@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#07090a">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Alpha HUD</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+<style>
+/* VOICE  a cockpit instrument: dark, calm, one loud number per screen
+   IDEA   a race car dash: colour means state (green on target, blue under, rose over), never decoration
+   COLOUR #07090a ground, #0e1214 cards, green/blue/rose for power state, amber for structure, cyan route
+   TYPE   Barlow Condensed numerals, Inter labels
+   LAYOUT fixed 832x384 stage (S23+ landscape CSS size) scaled to fit any screen */
+:root{
+  --bg:#07090a;--card:#0e1214;--line:#1a2226;--line2:#222c31;--dim:#9aa4ab;--dim2:#6b777f;--ink:#eef2f4;
+  --green:#4ade80;--green-bg:#10291c;--green-zone:#1f5134;--blue:#60a5fa;--blue-bg:#0f2036;--rose:#fb7185;--rose-bg:#35131b;
+  --amber:#f59e0b;--amber-bg:#2b1f08;--hr:#fb923c;--cyan:#38bdf8;--route:#3b82f6;
+  --num:'Barlow Condensed','Roboto Condensed',sans-serif-condensed,Roboto,'Arial Narrow',sans-serif;
+  --txt:Inter,Roboto,system-ui,sans-serif;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hidden;font-family:var(--txt);user-select:none;-webkit-user-select:none;touch-action:none}
+#stage{position:absolute;left:50%;top:50%;width:832px;height:384px;transform-origin:0 0;overflow:hidden;background:var(--bg)}
+.num{font-family:var(--num);font-stretch:75%;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-.01em}
+.unit{font-family:var(--num);font-stretch:75%;font-weight:600;color:var(--dim)}
+.screen{position:absolute;inset:0;padding:14px 18px 12px;display:flex;flex-direction:column;gap:10px;transition:opacity .25s ease,transform .25s ease}
+.screen.off{opacity:0;pointer-events:none;transform:translateX(24px)}
+.screen.off.left{transform:translateX(-24px)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;min-width:0;min-height:0}
+.strip{display:flex;justify-content:space-between;align-items:center;font-size:15px;color:var(--dim);font-variant-numeric:tabular-nums;height:24px;flex:none}
+.strip .l,.strip .r{display:flex;gap:18px;align-items:center;white-space:nowrap}
+.strip .r{gap:8px}
+.strip b{color:var(--ink);font-weight:600}
+.pill{font-weight:600;padding:3px 10px;border-radius:999px;font-size:14px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.pill.good{background:var(--green-bg);color:var(--green)}
+.pill.bad{background:var(--rose-bg);color:var(--rose)}
+.pill.neutral{background:#151c20;color:var(--dim)}
+.lbl{font-size:13px;color:var(--dim)}
+[hidden]{display:none!important}
+.s-low{color:var(--blue)!important}.s-on{color:var(--green)!important}.s-high{color:var(--rose)!important}.s-off{color:var(--ink)!important}
+
+/* ---------- main ---------- */
+.g-main{flex:1;display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:14px;min-height:0}
+.col{display:grid;gap:10px;min-height:0}
+.col.left{grid-template-rows:minmax(0,1fr) auto}
+.col.metrics{grid-template-rows:repeat(3,minmax(0,1fr))}
+.pcard{padding:12px 20px 14px;display:flex;flex-direction:column;justify-content:space-between}
+.pcard .hd{display:flex;justify-content:space-between;align-items:baseline;font-size:15px;color:var(--dim);font-weight:500}
+.pcard .hd .band{font-weight:600}
+.pcard .big{display:flex;align-items:baseline;gap:10px;margin-top:-4px}
+.pcard .big .num{font-size:126px;line-height:.86;letter-spacing:-.02em;transition:color .4s}
+.pcard .big .unit{font-size:36px}
+.zbar{position:relative;height:12px;border-radius:6px;background:var(--line)}
+.zbar .zone{position:absolute;left:38%;width:24%;top:0;bottom:0;border-radius:6px;background:var(--green-zone)}
+.zbar .tk{position:absolute;left:50%;top:-4px;width:4px;height:20px;border-radius:2px;background:var(--ink);transform:translateX(-2px);transition:left .5s ease}
+.lapcard{padding:9px 20px 10px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr) minmax(0,1fr);align-items:end}
+.lapcard .c1{display:flex;flex-direction:column;gap:1px;min-width:0;padding-right:14px}
+.lapcard .c1 .nm{font-size:17px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lapcard .c2,.lapcard .c3{display:flex;flex-direction:column;gap:2px;min-width:0;border-left:1px solid var(--line)}
+.lapcard .c2{padding:0 14px}.lapcard .c3{padding-left:14px}
+.lapcard .row{display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:13px;color:var(--dim);white-space:nowrap}
+.lapcard .row .pill{font-size:13px;padding:1px 7px}
+.lapcard .v{font-size:50px;line-height:.95}
+.lapcard .v.w{color:var(--green)}
+.mcard{padding:8px 16px;display:flex;justify-content:space-between;align-items:center}
+.mcard .k{display:flex;flex-direction:column;gap:2px;font-size:14px;color:var(--dim)}
+.mcard .k small{font-size:12px;color:var(--dim2)}
+.mcard .val{display:flex;align-items:baseline;gap:6px}
+.mcard .val .num{font-size:62px;line-height:1}
+.mcard .val span:last-child{font-size:15px;color:var(--dim)}
+.routebar{display:flex;align-items:center;gap:12px;font-size:13px;color:var(--dim);height:14px;flex:none;white-space:nowrap}
+.track{flex:1;position:relative;height:8px;border-radius:4px;background:var(--line)}
+.track i{position:absolute;top:0;bottom:0;border-radius:4px}
+.track .seg{background:#1d262b}
+.track .done{background:var(--route);opacity:.85}
+.track .cut{width:3px;top:-1px;bottom:-1px;background:var(--bg);border-radius:0}
+.track .cur{top:-6px;height:2px;bottom:auto;background:var(--ink);opacity:.55;border-radius:1px}
+
+/* ---------- map ---------- */
+#scr-map{padding:12px 14px;display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:12px}
+.mapcol{display:flex;flex-direction:column;gap:8px;min-height:0}
+#mapbox{position:relative;flex:1;border-radius:18px;overflow:hidden;border:1px solid var(--line);background:#0a1015}
+#ml,#mapcv{position:absolute!important;inset:0;width:100%;height:100%}
+#ml .maplibregl-ctrl-attrib{background:rgba(7,9,10,.7)!important;font-size:9px}
+#ml .maplibregl-ctrl-attrib a{color:#6b777f!important}
+#ml .maplibregl-ctrl-attrib-button{filter:invert(.7);transform:scale(.8)}
+#alpha{position:absolute;left:50%;top:70%;width:72px;height:92px;margin:-46px 0 0 -36px;pointer-events:none;filter:drop-shadow(0 4px 6px rgba(0,0,0,.6))}
+.chip{position:absolute;left:12px;top:12px;display:flex;align-items:center;gap:10px;background:rgba(14,18,20,.93);border:1px solid #3b2a0b;border-radius:14px;padding:8px 14px 8px 10px;transition:opacity .3s,border-color .3s}
+.chip .d{font-family:var(--num);font-stretch:75%;font-weight:700;font-size:26px;color:var(--amber);font-variant-numeric:tabular-nums;line-height:1.05}
+.chip .t{font-size:13px;color:var(--ink)}
+.chip svg path{stroke:var(--amber)}
+.chip.warn{border-color:#5b1a26}.chip.warn .d{color:var(--rose)}.chip.warn svg path{stroke:var(--rose)}
+.chip.mild{border-color:#1a2a33}.chip.mild .d{color:var(--cyan)}.chip.mild svg path{stroke:var(--cyan)}
+.ovl{position:absolute;right:12px;bottom:10px;font-size:13px;color:var(--dim);background:rgba(14,18,20,.88);padding:4px 10px;border-radius:10px;white-space:nowrap}
+#compass{position:absolute;right:10px;top:10px;width:30px;height:30px}
+#scale{position:absolute;left:12px;bottom:12px;font-size:10px;color:var(--dim);display:flex;align-items:center;gap:6px}
+#scale i{display:block;height:3px;border-radius:1.5px;background:var(--dim)}
+.ahead{padding:6px 12px;display:flex;align-items:center;gap:10px;border-radius:14px;flex:none}
+.ahead span{font-size:12px;color:var(--dim);white-space:nowrap}
+#aheadcv{flex:1;height:28px;min-width:0}
+.rcol{display:grid;grid-template-rows:minmax(0,1fr) auto auto;gap:10px;min-height:0}
+#scr-map .pcard{padding:10px 18px 12px}
+#scr-map .pcard .hd{font-size:14px}
+#scr-map .pcard .big{gap:8px;margin-top:0}
+#scr-map .pcard .big .num{font-size:106px;line-height:.85}
+#scr-map .pcard .big .unit{font-size:30px}
+#scr-map .zbar{height:10px}
+.lapmini{padding:7px 14px 8px;display:flex;flex-direction:column;gap:1px;border-radius:14px}
+.lapmini .row{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;color:var(--dim)}
+.lapmini .row b{color:var(--ink);font-weight:600}
+.lapmini .row .pill{font-size:13px;padding:1px 8px}
+.lapmini .vals{display:flex;justify-content:space-between;align-items:baseline}
+.lapmini .vals .num{font-size:44px;line-height:1}
+.lapmini .vals small{font-size:12px;color:var(--dim);margin-left:6px}
+.mini3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.mini3 .card{border-radius:14px;padding:6px 10px 7px;display:flex;flex-direction:column;gap:2px}
+.mini3 .num{font-size:38px;line-height:1}
+
+/* ---------- intervals ---------- */
+.blocks{display:flex;gap:6px;align-items:center}
+.blocks i{width:44px;height:20px;border-radius:5px;background:var(--line);color:var(--bg);font-size:12px;font-weight:700;font-style:normal;display:flex;align-items:center;justify-content:center;font-variant-numeric:tabular-nums}
+.blocks i.done{background:var(--amber)}
+.blocks i.now{background:var(--ink)}
+.blocks b{margin-left:8px}
+.g-int{flex:1;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);gap:14px;min-height:0}
+.tcard{padding:14px 20px 16px;display:flex;flex-direction:column;justify-content:space-between}
+.tcard .hd{font-size:15px;color:var(--dim);font-weight:500}
+.tcard .num.cd{font-size:136px;line-height:.9;letter-spacing:-.02em}
+.tcard .prog{height:10px;border-radius:5px;background:var(--line);overflow:hidden}
+.tcard .prog i{display:block;height:100%;width:0;background:var(--amber);border-radius:5px;transition:width .9s linear}
+.tcard.rest .prog i{background:var(--cyan)}
+.tcard .sub{font-size:14px;color:var(--dim)}
+#scr-int .pcard .big .num{font-size:146px;line-height:.88}
+#scr-int .pcard .big .unit{font-size:38px}
+.ibot{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;font-size:15px;color:var(--dim);font-variant-numeric:tabular-nums}
+.ibot .la{display:flex;flex-direction:column;gap:2px}
+.ibot .la .num{font-size:48px;line-height:.95}
+.ibot .sm{display:flex;gap:16px;padding-bottom:4px;white-space:nowrap}
+.ibot .sm b{color:var(--ink);font-weight:600}
+.startcard{display:flex;flex-direction:column;justify-content:center;align-items:flex-start;gap:6px}
+.startcard .num{font-size:96px;line-height:.9;color:var(--amber)}
+
+/* ---------- garage ---------- */
+#garage{padding:22px 26px 18px;display:grid;grid-template-columns:minmax(0,0.9fr) minmax(0,1.5fr);gap:22px}
+.brand{display:flex;flex-direction:column;justify-content:space-between;min-height:0}
+.brand h1{font-family:var(--num);font-stretch:75%;font-weight:700;font-size:54px;line-height:.95;margin:8px 0 0;letter-spacing:-.01em}
+.brand .tag{font-size:14px;color:var(--dim);margin-top:6px;line-height:1.4}
+.brand .route{display:flex;align-items:center;gap:10px;font-size:14px;color:var(--ink)}
+.brand .route i{width:9px;height:9px;border-radius:50%;background:var(--dim2);flex:none}
+.brand .route i.ok{background:var(--green);box-shadow:0 0 0 4px rgba(74,222,128,.15)}
+.gright{display:flex;flex-direction:column;gap:12px;min-height:0}
+.sens{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;flex:1;min-height:0}
+.stile{padding:14px 16px 14px;display:flex;flex-direction:column;justify-content:space-between;gap:6px;cursor:pointer;transition:border-color .2s}
+.stile .top{display:flex;justify-content:space-between;align-items:center;font-size:13px;color:var(--dim)}
+.stile .dot{width:9px;height:9px;border-radius:50%;background:var(--dim2)}
+.stile.on{border-color:#1d3a2a}.stile.on .dot{background:var(--green);box-shadow:0 0 0 4px rgba(74,222,128,.15)}
+.stile.connecting .dot,.stile.lost .dot{background:var(--amber);animation:pulse 1s infinite}
+.stile .ic{color:#3a4a54;display:block;margin-bottom:4px}
+.stile .nm{font-size:13px;color:var(--dim);line-height:1.35;margin-top:4px;min-height:35px}
+.stile .live{font-family:var(--num);font-stretch:75%;font-weight:700;font-size:58px;line-height:.95;font-variant-numeric:tabular-nums;color:var(--dim2)}
+.stile.on .live{color:var(--ink)}
+.stile .act{display:inline-flex;align-items:center;justify-content:center;height:34px;border-radius:10px;background:#0f2533;color:var(--cyan);font-size:13px;font-weight:600}
+.stile.on .act{background:var(--green-bg);color:var(--green)}
+.stile.connecting .act,.stile.lost .act{background:var(--amber-bg);color:var(--amber)}
+.recs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:14px}
+.recs div{border-top:1px solid var(--line);padding-top:8px}
+.recs span{display:block;font-size:12px;color:var(--dim)}
+.recs b{font-family:var(--num);font-stretch:75%;font-size:30px;font-weight:700;font-variant-numeric:tabular-nums}
+.stile .live small{font-size:16px;color:var(--dim);font-weight:600;margin-left:4px}
+
+@keyframes pulse{50%{opacity:.35}}
+.btns{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.6fr);gap:10px;flex:none}
+.btn{appearance:none;border:1px solid var(--line2);background:var(--card);color:var(--ink);font:600 16px var(--txt);border-radius:14px;padding:0 16px;height:54px;display:flex;align-items:center;justify-content:center;gap:10px;cursor:pointer}
+.btn.go{background:var(--green);border-color:var(--green);color:#052e16;font-size:19px}
+.btn.small{height:40px;font-size:14px;border-radius:11px}
+.btn.warn{color:var(--rose);border-color:#4a1d26}
+.btn:active{transform:scale(.98)}
+.hint{font-size:12px;color:var(--dim2);flex:none}
+
+/* ---------- menu / summary ---------- */
+.sheet{position:absolute;inset:0;background:var(--bg);display:grid;grid-template-columns:200px minmax(0,1fr);gap:0;z-index:20;transition:opacity .2s}
+.sheet nav{padding:16px 10px 16px 16px;display:flex;flex-direction:column;gap:4px;border-right:1px solid var(--line)}
+.sheet nav button{appearance:none;border:0;background:none;color:var(--dim);font:500 15px var(--txt);text-align:left;padding:9px 12px;border-radius:10px;cursor:pointer}
+.sheet nav button.on{background:var(--card);color:var(--ink)}
+.sheet nav .sp{flex:1}
+.pane{padding:16px 20px;overflow-y:auto;touch-action:pan-y;display:flex;flex-direction:column;gap:12px}
+.pane h2{font-size:13px;font-weight:600;color:var(--dim);margin:0;letter-spacing:.02em}
+.rowset{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.field{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:10px 12px;display:flex;justify-content:space-between;align-items:center;gap:10px}
+.field .fl{font-size:13px;color:var(--dim);line-height:1.3}
+.field .fl b{display:block;color:var(--ink);font-size:14px;font-weight:600}
+.step{display:flex;align-items:center;gap:6px}
+.step button{appearance:none;width:36px;height:36px;border-radius:10px;border:1px solid var(--line2);background:#141a1d;color:var(--ink);font:600 20px var(--txt);cursor:pointer}
+.step output{min-width:58px;text-align:center;font-family:var(--num);font-stretch:75%;font-weight:700;font-size:26px;font-variant-numeric:tabular-nums}
+.note{font-size:13px;color:var(--dim);line-height:1.5;margin:0}
+.meter{height:8px;border-radius:4px;background:var(--line);overflow:hidden}.meter i{display:block;height:100%;width:0;background:var(--cyan)}
+#summary{position:absolute;inset:0;background:var(--bg);z-index:25;padding:18px 22px 16px;display:grid;grid-template-columns:minmax(0,.95fr) minmax(0,1.3fr);gap:18px}
+.sumL{display:flex;flex-direction:column;justify-content:space-between;min-height:0}
+.sumL .num.tt{font-size:110px;line-height:.85}
+.stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.stats div{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:6px 10px}
+.stats .num{font-size:30px;line-height:1}
+.stats span{display:block;font-size:12px;color:var(--dim)}
+.laps{padding:10px 14px;display:flex;flex-direction:column;min-height:0}
+.laps table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+.laps th{font-size:12px;color:var(--dim);font-weight:500;text-align:right;padding:4px 6px;border-bottom:1px solid var(--line)}
+.laps th:first-child,.laps td:first-child{text-align:left}
+.laps td{font-size:15px;text-align:right;padding:7px 6px;border-bottom:1px solid var(--line);white-space:nowrap}
+.laps td .num{font-size:22px}
+.laps .best{color:var(--green);font-weight:600}
+#toast{position:absolute;left:50%;top:8px;transform:translate(-50%,-60px);z-index:30;background:#151b1f;border:1px solid var(--line2);color:var(--ink);font-size:14px;font-weight:500;padding:7px 14px;border-radius:999px;transition:transform .3s ease;white-space:nowrap;display:flex;gap:8px;align-items:center}
+#toast.show{transform:translate(-50%,0)}
+#toast i{width:8px;height:8px;border-radius:50%;background:var(--amber)}
+#toast.ok i{background:var(--green)}#toast.err i{background:var(--rose)}
+#demo-badge{position:absolute;left:18px;top:1px;font-size:10px;color:var(--amber);letter-spacing:.08em;z-index:15;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="stage">
+
+<!-- ============ GARAGE ============ -->
+<section class="screen" id="garage">
+  <div class="brand">
+    <div>
+      <svg width="62" height="62" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="16" fill="#0e1214" stroke="#1a2226"/><g transform="translate(32 33) scale(.62)"><use href="#alpha-shape"/></g></svg>
+      <h1>Alpha HUD</h1>
+      <div class="tag">Power, laps and the road ahead, on a screen you can read at 45 km/h.</div>
+      <div class="recs"><div><span>Morning record</span><b id="g-recam">70:44</b></div><div><span>Evening record</span><b id="g-recpm">68:38</b></div></div>
+    </div>
+    <div class="route"><i id="g-gps"></i><span id="g-route">Waiting for GPS…</span></div>
+  </div>
+  <div class="gright">
+    <div class="sens">
+      <div class="card stile" data-s="power"><div class="top"><span>Power meter</span><span class="dot"></span></div><div><svg class="ic" width="52" height="52" viewBox="0 0 52 52" aria-hidden="true"><path d="M27 6 L12 30 H23 L20 46 L36 20 H25 Z" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="round"/></svg><div class="live" id="g-power" hidden>–<small>W</small></div><div class="nm" id="g-power-nm">Not connected</div></div><div class="act" id="g-power-act">Connect</div></div>
+      <div class="card stile" data-s="hr"><div class="top"><span>Heart rate</span><span class="dot"></span></div><div><svg class="ic" width="52" height="52" viewBox="0 0 52 52" aria-hidden="true"><path d="M26 44 C10 33 6 25 6 18 C6 11 11 7 17 7 C21 7 24 9 26 13 C28 9 31 7 35 7 C41 7 46 11 46 18 C46 25 42 33 26 44 Z" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="round"/></svg><div class="live" id="g-hr" hidden>–<small>bpm</small></div><div class="nm" id="g-hr-nm">Not connected</div></div><div class="act" id="g-hr-act">Connect</div></div>
+      <div class="card stile" data-s="speed"><div class="top"><span>Speed sensor</span><span class="dot"></span></div><div><svg class="ic" width="52" height="52" viewBox="0 0 52 52" aria-hidden="true"><circle cx="26" cy="26" r="19" fill="none" stroke="currentColor" stroke-width="3"/><circle cx="26" cy="26" r="4" fill="currentColor"/><path d="M26 26 L37 15" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg><div class="live" id="g-speed" hidden>–<small>km/h</small></div><div class="nm" id="g-speed-nm">Optional · GPS used</div></div><div class="act" id="g-speed-act">Connect</div></div>
+    </div>
+    <div class="btns">
+      <button class="btn" id="b-demo">Demo ride</button>
+      <button class="btn go" id="b-ride">Start riding</button>
+    </div>
+    <div class="hint">In the ride: swipe for the next screen · press and hold anywhere for the menu</div>
+  </div>
+</section>
+
+<!-- ============ COMMUTE ============ -->
+<section class="screen off" id="scr-main">
+  <header class="strip">
+    <div class="l"><b id="m-clock">--:--</b><span id="m-ride">Ready</span><span id="m-mode"></span></div>
+    <div class="r"><span id="m-rec-lbl"></span><span class="pill good" id="m-rec" hidden></span></div>
+  </header>
+  <div class="g-main">
+    <div class="col left">
+      <div class="card pcard">
+        <div class="hd"><span>Power · 30 s</span><span class="band" id="m-band"></span></div>
+        <div class="big"><span class="num" id="m-pw">–</span><span class="unit">W</span></div>
+        <div class="zbar"><div class="zone"></div><div class="tk" id="m-tk"></div></div>
+      </div>
+      <div class="card lapcard">
+        <div class="c1"><span class="lbl" id="m-lapno">Lap 1</span><span class="nm" id="m-lapnm">–</span><span class="lbl" id="m-lapleft"></span></div>
+        <div class="c2"><div class="row"><span>Lap time</span><span class="pill good" id="m-lapd" hidden></span></div><span class="num v" id="m-lapt">0:00</span></div>
+        <div class="c3"><span class="lbl">Lap avg</span><span style="display:flex;align-items:baseline;gap:4px"><span class="num v w" id="m-lapw">–</span><span class="unit" style="font-size:20px">W</span></span></div>
+      </div>
+    </div>
+    <div class="col metrics">
+      <div class="card mcard"><span class="k">Speed<small id="m-vsrc">GPS</small></span><span class="val"><span class="num" id="m-v">–</span><span>km/h</span></span></div>
+      <div class="card mcard"><span class="k">Cadence<small id="m-cadt">78–82</small></span><span class="val"><span class="num" id="m-cad">–</span><span>rpm</span></span></div>
+      <div class="card mcard"><span class="k">Heart rate<small id="m-hrz"></small></span><span class="val"><span class="num" id="m-hr" style="color:var(--hr)">–</span><span>bpm</span></span></div>
+    </div>
+  </div>
+  <footer class="routebar"><span id="m-from">Lier</span><div class="track" id="m-track"></div><span id="m-to"></span></footer>
+</section>
+
+<!-- ============ MAP ============ -->
+<section class="screen off" id="scr-map">
+  <div class="mapcol">
+    <div id="mapbox">
+      <div id="ml"></div>
+      <canvas id="mapcv"></canvas>
+      <svg id="alpha" viewBox="-36 -46 72 92" aria-hidden="true"><use href="#alpha-shape"/></svg>
+      <div class="chip" id="chip" hidden>
+        <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" id="chip-ic"><path d="M20 26 V16 C20 10 16 7 10 7 H6" fill="none" stroke-width="3" stroke-linecap="round"/><path d="M10 2 L5 7 L10 12" fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <div style="display:flex;flex-direction:column"><span class="d" id="chip-d">250 m</span><span class="t" id="chip-t">Long left bend</span></div>
+      </div>
+      <svg id="compass" viewBox="-15 -15 30 30" aria-hidden="true"><circle r="14" fill="#0e1214" stroke="#1a2226" stroke-width="1.5"/><g id="compass-n"><path d="M-4 3 L0 -9 L4 3 Z" fill="#ef4444"/><path d="M-4 3 L0 9 L4 3 Z" fill="#3a454c"/></g></svg>
+      <div id="scale"><i id="scale-bar" style="width:48px"></i><span id="scale-t">200 m</span></div>
+      <div class="ovl" id="m-lapend"></div>
+    </div>
+    <div class="card ahead"><span>Next 1 km</span><canvas id="aheadcv"></canvas><span id="ahead-r">1 km</span></div>
+  </div>
+  <div class="rcol">
+    <div class="card pcard">
+      <div class="hd"><span>Power · 30 s</span><span class="band" id="p-band"></span></div>
+      <div class="big"><span class="num" id="p-pw">–</span><span class="unit">W</span></div>
+      <div class="zbar"><div class="zone"></div><div class="tk" id="p-tk"></div></div>
+    </div>
+    <div class="card lapmini">
+      <div class="row"><span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis"><b id="p-lapno">Lap 1</b> · <span id="p-lapnm">–</span></span><span class="pill good" id="p-lapd" hidden></span></div>
+      <div class="vals"><span><span class="num" id="p-lapt">0:00</span><small>lap time</small></span><span><span class="num" id="p-lapw" style="color:var(--green)">–</span><span class="unit" style="font-size:18px;margin-left:4px">W avg</span></span></div>
+    </div>
+    <div class="mini3">
+      <div class="card"><span class="lbl">km/h</span><span class="num" id="p-v">–</span></div>
+      <div class="card"><span class="lbl">rpm</span><span class="num" id="p-cad">–</span></div>
+      <div class="card"><span class="lbl">bpm</span><span class="num" id="p-hr" style="color:var(--hr)">–</span></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ INTERVALS ============ -->
+<section class="screen off" id="scr-int">
+  <header class="strip">
+    <div class="l"><b id="i-clock">--:--</b><span id="i-name">VO2 max · 5 × 3 min</span></div>
+    <div class="r blocks" id="i-blocks"></div>
+  </header>
+  <div class="g-int">
+    <div class="card tcard" id="i-tcard">
+      <span class="hd" id="i-hd">Lap 1 · time left</span>
+      <span class="num cd" id="i-cd">3:00</span>
+      <div style="display:flex;flex-direction:column;gap:6px"><div class="prog"><i id="i-prog"></i></div><span class="sub" id="i-sub"></span></div>
+    </div>
+    <div class="card pcard">
+      <div class="hd"><span>Power · 3 s</span><span class="band" id="i-band"></span></div>
+      <div class="big"><span class="num" id="i-pw">–</span><span class="unit">W</span></div>
+      <div class="ibot">
+        <div class="la"><span class="lbl" id="i-lapl">Lap avg</span><span style="display:flex;align-items:baseline;gap:4px"><span class="num" id="i-lapw">–</span><span class="unit" style="font-size:20px">W</span></span></div>
+        <div class="sm"><span><b id="i-cad">–</b> rpm</span><span><b id="i-hr" style="color:var(--hr)">–</b> bpm</span><span><b id="i-v">–</b> km/h</span></div>
+      </div>
+    </div>
+  </div>
+  <footer class="routebar"><span id="i-sec">–</span><div class="track"><i class="done" id="i-clear" style="left:0;width:0;background:var(--route)"></i></div><span id="i-clr"></span></footer>
+</section>
+
+<!-- ============ MENU ============ -->
+<div class="sheet" id="menu" hidden>
+  <nav>
+    <button data-p="screens" class="on">Screens</button>
+    <button data-p="sensors">Sensors</button>
+    <button data-p="targets">Targets</button>
+    <button data-p="workout">Intervals</button>
+    <button data-p="map">Offline map</button>
+    <span class="sp"></span>
+    <button data-p="ride">Ride</button>
+    <button id="menu-close" style="color:var(--cyan)">Close</button>
+  </nav>
+  <div class="pane" id="pane"></div>
+</div>
+
+<!-- ============ SUMMARY ============ -->
+<section id="summary" hidden>
+  <div class="sumL">
+    <div>
+      <div class="lbl" id="s-title">Morning ride · Lier → Exxon</div>
+      <div class="num tt" id="s-time">70:12</div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:8px"><span class="pill good" id="s-rec">0:32 faster than record</span></div>
+    </div>
+    <div class="stats">
+      <div><span>Distance</span><b class="num" id="s-dist">38.8</b> <span style="display:inline">km</span></div>
+      <div><span>Avg speed</span><b class="num" id="s-v">33.2</b> <span style="display:inline">km/h</span></div>
+      <div><span>Avg power</span><b class="num" id="s-w">198</b> <span style="display:inline">W</span></div>
+      <div><span>Avg heart rate</span><b class="num" id="s-hr">131</b> <span style="display:inline">bpm</span></div>
+    </div>
+    <button class="btn small" id="s-done">Done</button>
+  </div>
+  <div class="card laps"><table><thead><tr><th>Lap</th><th>Time</th><th>vs best</th><th>Avg W</th><th>Avg km/h</th></tr></thead><tbody id="s-laps"></tbody></table></div>
+</section>
+
+<div id="toast"><i></i><span id="toast-t"></span></div>
+<div id="demo-badge" hidden>DEMO</div>
+</div>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+<defs>
+<linearGradient id="alphaBody" x1="0" x2="1"><stop offset="0" stop-color="#1f73c4"/><stop offset=".5" stop-color="#3d9be8"/><stop offset="1" stop-color="#1f73c4"/></linearGradient>
+<linearGradient id="alphaHood" x1="0" x2="1"><stop offset="0" stop-color="#c9d0d4"/><stop offset=".5" stop-color="#fff"/><stop offset="1" stop-color="#c9d0d4"/></linearGradient>
+<g id="alpha-shape">
+<ellipse cx="2" cy="6" rx="18" ry="42" fill="#000" opacity=".45"/>
+<path d="M0 -42 C9 -42 15 -36 16 -26 C17 -18 17 -10 16.5 0 C16 14 15 26 12 34 C9 40 4 42 0 42 C-4 42 -9 40 -12 34 C-15 26 -16 14 -16.5 0 C-17 -10 -17 -18 -16 -26 C-15 -36 -9 -42 0 -42 Z" fill="url(#alphaBody)" stroke="#0b1520" stroke-width="1.5"/>
+<ellipse cx="0" cy="-21" rx="9.5" ry="14" fill="#3593e4" stroke="#8cc6f5" stroke-width="1"/>
+<rect x="-3" y="-40.5" width="6" height="3" rx="1.2" fill="#eef2f4"/>
+<g fill="#f2f4f5"><path d="M-15.6 -30 L-14.2 -30 L-14.6 -26 L-16 -26 Z"/><path d="M-16 -24 L-14.6 -24 L-14.9 -20 L-16.3 -20 Z"/><path d="M-16.3 -18 L-14.9 -18 L-15.1 -14 L-16.5 -14 Z"/><path d="M-16.5 -11 L-15.1 -11 L-14.4 6 L-15.8 6 Z"/><path d="M15.6 -30 L14.2 -30 L14.6 -26 L16 -26 Z"/><path d="M16 -24 L14.6 -24 L14.9 -20 L16.3 -20 Z"/><path d="M16.3 -18 L14.9 -18 L15.1 -14 L16.5 -14 Z"/><path d="M16.5 -11 L15.1 -11 L14.4 6 L15.8 6 Z"/></g>
+<path d="M-13 2 C-13 -1 -10 -3 0 -3 C10 -3 13 -1 13 2 L13.5 24 C13.5 31 8 35 0 35 C-8 35 -13.5 31 -13.5 24 Z" fill="#eef2f4"/>
+<path d="M0 1 C7 1 9.5 6 9.5 14 C9.5 24 6 31 0 33 C-6 31 -9.5 24 -9.5 14 C-9.5 6 -7 1 0 1 Z" fill="url(#alphaHood)" stroke="#9aa4ab" stroke-width=".8"/>
+<path d="M-7 6 C-5 2.5 5 2.5 7 6 C5 7.5 -5 7.5 -7 6 Z" fill="#1b2530"/>
+<rect x="-12" y="-2" width="3" height="1.6" rx=".8" fill="#1b2530"/><rect x="9" y="-2" width="3" height="1.6" rx=".8" fill="#1b2530"/>
+</g>
+</defs>
+</svg>
+<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js" async id="mlscript"></script>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
