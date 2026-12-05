@@ -40,8 +40,10 @@ export class MapView {
   _initML() {
     this.ml = new maplibregl.Map({ container: 'ml', style: STYLE, interactive: false, attributionControl: false, fadeDuration: 0,
       center: [4.5, 51.2], zoom: 14, bearing: 0, renderWorldCopies: false, maxTileCacheSize: 400 });
-    this.ml.addControl(new maplibregl.AttributionControl({ compact: true, customAttribution: ATTR }), 'bottom-left');
-    this.ml.on('load', () => { this.mlReady = true; document.getElementById('scale').style.left = '40px'; });
+    this.ml.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-left');
+    // start with the credits folded into the (i) button; tapping it still opens them
+    const fold = () => { const a = this.box.querySelector('.maplibregl-ctrl-attrib'); if (a) a.classList.remove('maplibregl-compact-show'); };
+    this.ml.on('load', () => { this.mlReady = true; document.getElementById('scale').style.left = '40px'; fold(); setTimeout(fold, 1500); setTimeout(fold, 5000); });
     this.ml.on('error', e => console.warn('map', e && e.error && e.error.message));
   }
   setRoute(route) { this.route = route; }
@@ -62,9 +64,10 @@ export class MapView {
     const zt = Math.max(14.6, Math.min(16.2, 16.2 - (kmh - 10) * (1.6 / 35)));
     this.z += (zt - this.z) * Math.min(1, dt * 0.8);
     // bearing, eased along the shortest way
-    const hd = f.head * 180 / Math.PI;
-    let d = ((hd - this.bear + 540) % 360) - 180;
-    this.bear = (this.bear + d * Math.min(1, dt * 4) + 360) % 360;
+    // route headings are unwrapped (can be -900 deg); fold into 0..360 and take the short way round
+    const hd = (((f.head * 180 / Math.PI) % 360) + 360) % 360;
+    const d = ((((hd - this.bear) % 360) + 540) % 360) - 180;
+    this.bear = (((this.bear + d * Math.min(1, dt * 4)) % 360) + 360) % 360;
     const th = this.bear * Math.PI / 180;
     const cosLat = Math.cos(f.lat * Math.PI / 180);
     const ppm = 512 * Math.pow(2, this.z) / (2 * Math.PI * R * cosLat);
