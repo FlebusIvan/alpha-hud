@@ -1,19 +1,38 @@
 import { Route, hav } from './route.js';
 import { Sensor } from './ble.js';
 import { MapView, corridorTiles, TILEJSON } from './map.js';
+import { BikeCheck, fetchWeather, headComp, windWatts, compass, BIKE } from './physics.js';
 
-const VERSION = '1.0.0';
+const VERSION = '1.2.0';
 const $ = id => document.getElementById(id);
 const stage = $('stage');
 const qs = new URLSearchParams(location.search);
 
 /* ---------------- settings ---------------- */
-const DEF = { bandLo: 195, bandHi: 205, cadLo: 78, cadHi: 82, autolapKm: 5, aLat: 2.0, circ: 0,
+const DEF = { bandLo: 195, bandHi: 205, cadLo: 78, cadHi: 82, autolapKm: 5, aLat: 2.0, circ: 0, weight: 101.9, chainKm: 500,
   wk: { name: 'VO2 max', reps: 5, work: 180, rest: 180, lo: 315, hi: 330, restW: 150 }, demoSpeed: 10 };
 function loadJSON(k, d) { try { const v = JSON.parse(localStorage.getItem(k)); return v == null ? d : v; } catch (e) { return d; } }
 function saveJSON(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
 const S = Object.assign({}, DEF, loadJSON('hud.settings', {})); S.wk = Object.assign({}, DEF.wk, S.wk || {});
 const saveS = () => saveJSON('hud.settings', S);
+
+/* ---------------- chain log ---------------- */
+// distances in metres; m = total on the bike, mw = since the last wax
+const newChain = name => ({ name, m: 0, mw: 0, waxed: null, log: [] });
+const CH = loadJSON('hud.chains', null) || { fitted: 0, list: [newChain('Chain A'), newChain('Chain B')] };
+const saveCH = () => saveJSON('hud.chains', CH);
+const chainNow = () => CH.list[CH.fitted] || CH.list[0];
+const chainState = c => { const f = c.mw / (S.chainKm * 1000); return f >= 1 ? 'bad' : f >= 0.8 ? 'warn' : 'good'; };
+const chainWord = c => ({ good: 'Fresh enough', warn: 'Re-wax soon', bad: 'Re-wax due' })[chainState(c)];
+const dayStr = ts => { const d = new Date(ts); return d.getDate() + '/' + (d.getMonth() + 1); };
+let chainSaved = 0;
+// credit the ride distance to the fitted chain (real rides only, never the demo)
+function chainCredit(force) {
+  if (demo || !ride || !ride.started) return;
+  const dd = ride.dist - (ride.chainCred || 0);
+  if (dd > 0) { const c = chainNow(); c.m += dd; c.mw += dd; ride.chainCred = ride.dist; }
+  if (force || now() - chainSaved > 15000) { saveCH(); chainSaved = now(); }
+}
 
 /* ---------------- formatting ---------------- */
 const pad = n => String(n).padStart(2, '0');
@@ -45,6 +64,25 @@ const buf = [];                                 // last 30 s of 1 Hz power
 let ride = null;                                // current ride (created on Start)
 let iv = { state: 'idle', rep: 0, t0: 0, dur: 0, avgs: [], sum: 0, n: 0 };
 let screen = 'garage';
+
+/* ---------------- weather & wind ---------------- */
+let wx = loadJSON('hud.wx', null);              // last live weather {T, p, ws, wd, gust, t, src}
+const DEMO_WX = { AM: { T: 6.4, p: 1037, ws: 0.8, wd: 45, t: 0, src: 'Strava weather, 4 Dec morning' }, PM: { T: 9.0, p: 1037, ws: 1.7, wd: 90, t: 0, src: 'Strava weather, 4 Dec evening' } };
+const W = () => demo ? demo.wx : wx;
+const wxFresh = () => wx && Date.now() - wx.t < 3 * 3600e3;
+async function refreshWeather() {
+  if (demo) return;
+  const g = live.gps, lat = g ? g.lat : 51.2, lon = g ? g.lon : 4.5;
+  try { wx = await fetchWeather(lat, lon); saveJSON('hud.wx', wx); if (match.route) buildTrack(match.route); renderGarage(); }
+  catch (e) { /* keep the last reading; offline is fine */ }
+}
+// travel heading in degrees: along the route when on it, else the GPS course
+function travelHead() {
+  const r = match.route;
+  if (r && match.s != null) return ((r.headingAt(match.s) * 180 / Math.PI) % 360 + 360) % 360;
+  if (live.gps && live.gps.head != null) return ((live.gps.head * 180 / Math.PI) % 360 + 360) % 360;
+  return null;
+}
 
 /* ---------------- sensors ---------------- */
 const sink = {
@@ -86,7 +124,7 @@ function onPos(lat, lon, acc, spd, head, t) {
   live.gps = lastFix; live.gpsT = t; live.gv = spd || 0;
   if (mapv) mapv.pushTrail(lat, lon);
   matchRoute(lat, lon, t);
-  if (!gpsSeen) { gpsSeen = true; renderGarage(); }
+  if (!gpsSeen) { gpsSeen = true; renderGarage(); if (!demo && !wxFresh()) refreshWeather(); }
 }
 let gpsSeen = false;
 
@@ -125,7 +163,7 @@ function setRoute(r, p, t) {
 
 /* ---------------- ride ---------------- */
 function newRide() {
-  ride = { started: false, t0: null, sStart: null, dist: 0, laps: [], secs: [], pwSum: 0, pwN: 0, hrSum: 0, hrN: 0, still: 0, done: false };
+  ride = { started: false, t0: null, sStart: null, dist: 0, laps: [], secs: [], pwSum: 0, pwN: 0, hrSum: 0, hrN: 0, still: 0, done: false, bike: null, windSum: 0, windN: 0 };
 }
 function startRide(t) {
   ride.started = true; ride.t0 = t; ride.sStart = match.s;
@@ -167,7 +205,10 @@ function finishRide(auto) {
     ride.full = true; ride.recDelta = ride.total + r.recordAt(ride.sStart) - r.record.time;
     if (ride.recDelta < 0) { if (!demo) saveRecord(r); ride.newRecord = true; }
   }
+  chainCredit(true);
   showSummary();
+  const c = chainNow();
+  if (!demo && chainState(c) !== 'good') setTimeout(() => toast(`${c.name}: ${Math.round(c.mw / 1000)} km since wax · ${chainWord(c).toLowerCase()}`, chainState(c) === 'bad' ? 'err' : ''), 1500);
 }
 // profile of time vs distance from the per-second samples, for new bests
 function profileFrom(s0, s1, tStart) {
@@ -219,11 +260,17 @@ function second() {
   const v = live.v || 0;
   if (!ride.started && !ride.done && v > 1.7) startRide(t);
   if (!ride.started || ride.done) return;
+  chainCredit(false);
   const s = match.route ? match.s : null;
   ride.secs.push({ t, s });
   if (ride.secs.length > 8000) ride.secs.shift();
   if (p1 != null) { ride.pwSum += p1; ride.pwN++; }
   if (live.hr != null && t - live.hrT < 5000) { ride.hrSum += live.hr; ride.hrN++; }
+  // live bike check (same method as the ride reports) and wind along the way
+  const hdeg = travelHead();
+  if (match.route && !ride.bike) ride.bike = new BikeCheck(match.route.dir, W(), S.weight + BIKE);
+  if (ride.bike) { ride.bike.wx = W(); ride.bike.M = S.weight + BIKE; ride.bike.push(t, live.v, p1, match.s != null ? hdeg : null); }
+  if (W() && hdeg != null && v > 3) { ride.windSum += headComp(W(), hdeg); ride.windN++; }
   let lap = ride.laps[ride.laps.length - 1];
   // section laps
   if (match.route && s != null) {
@@ -273,7 +320,8 @@ async function startDemo(speed, seek = 0) {
   const data = await (await fetch(qs.get('demofile') === 'pm' ? 'data/demo_pm.json' : 'data/demo.json')).json();
   const sh = +(qs.get('shift') || 0); if (sh) data.location = data.location.map(([a, b]) => [a + sh, b]);
   stopDemo(); match.route = null; match.s = null; match.i = -1;
-  demo = { data, i: 0, speed, t: Date.UTC(2026, 11, 4, 5, 32), v: 0, timer: null };
+  const pm = qs.get('demofile') === 'pm';
+  demo = { data, i: 0, speed, t: Date.UTC(2026, 11, 4, pm ? 16 : 5, pm ? 5 : 32), v: 0, timer: null, wx: DEMO_WX[pm ? 'PM' : 'AM'] };
   $('demo-badge').hidden = false; set('demo-badge', 'DEMO ' + speed + '×');
   live.p = live.hr = live.cad = null;
   newRide(); enterRide();
@@ -351,6 +399,18 @@ function buildTrack(r) {
   const tr = $('m-track'); tr.innerHTML = '';
   const add = (cls, l, w) => { const i = document.createElement('i'); i.className = cls; i.style.left = (l * 100) + '%'; if (w != null) i.style.width = (w * 100) + '%'; tr.appendChild(i); return i; };
   r.sections.forEach(s => add('seg', s.s0 / r.total, (s.s1 - s.s0) / r.total));
+  // tint the road ahead by wind: rose where it blows against you, green where it pushes
+  const w = W();
+  if (w && w.ws > 0.5) {
+    const CH = 400;
+    for (let a = 0; a < r.total; a += CH) {
+      const b = Math.min(r.total, a + CH), pa = r.at(a), pb = r.at(b);
+      const h = (Math.atan2(pb.x - pa.x, pb.y - pa.y) * 180 / Math.PI + 360) % 360, hc = headComp(w, h);
+      const k = Math.min(1, Math.abs(hc) / 5); if (k < 0.15) continue;
+      const i = add('wseg', a / r.total, (b - a) / r.total);
+      i.style.background = hc > 0 ? `rgba(251,113,133,${(0.18 + 0.5 * k).toFixed(2)})` : `rgba(74,222,128,${(0.15 + 0.45 * k).toFixed(2)})`;
+    }
+  }
   trackDone = add('done', 0, 0);
   r.sections.slice(1).forEach(s => add('cut', s.s0 / r.total));
   trackCur = add('cur', 0, 0);
@@ -408,6 +468,7 @@ function render(force) {
       set('m-lapno', k != null ? `Lap ${k + 1} of ${r.sections.length}` : 'Lap 1'); set('m-lapnm', k != null ? r.sections[k].name : (ride && ride.done ? 'Finished' : 'Waiting')); set('m-lapleft', k != null ? 'best ' + fmtT(r.sections[k].best) : '');
       set('m-lapt', '0:00'); $('m-lapd').hidden = true; set('m-lapw', '–');
     }
+    renderWindBike(t, v);
     set('m-v', vk); set('m-vsrc', live.vsrc === 'wheel' ? 'wheel sensor' : live.vsrc === 'demo' ? 'demo' : 'GPS');
     set('m-cad', cadTxt); $('m-cad').style.color = cad == null || cad === 0 || (cad >= S.cadLo && cad <= S.cadHi) ? '' : 'var(--amber)'; set('m-cadt', S.cadLo + '–' + S.cadHi);
     set('m-hr', hrTxt);
@@ -477,6 +538,27 @@ function render(force) {
   }
 }
 
+function renderWindBike(t, v) {
+  const w = W(), hd = travelHead(), pm = match.route ? match.route.dir === 'PM' : new Date().getHours() >= 12;
+  const wc = $('m-wind');
+  if (w && hd != null) {
+    const hc = headComp(w, hd), kmh = Math.round(Math.abs(hc) * 3.6), cross = Math.abs(w.ws * Math.sin((w.wd - hd) * Math.PI / 180));
+    const kind = Math.abs(hc) < 1 ? (cross > 1.5 ? 'Crosswind' : 'Calm') : hc > 0 ? 'Headwind' : 'Tailwind';
+    const ww = windWatts(w, v || 0, hd, pm);
+    wc.hidden = false; wc.className = 'wchip ' + (kind === 'Headwind' ? 'head' : kind === 'Tailwind' ? 'tail' : '');
+    $('m-warr').setAttribute('transform', `rotate(${(w.wd + 180 - hd).toFixed(0)})`);
+    set('m-windt', kind === 'Calm' ? 'Calm' : kind === 'Crosswind' ? `Cross ${Math.round(cross * 3.6)} km/h` : `${kind === 'Headwind' ? 'Head' : 'Tail'} ${kmh} km/h`);
+    set('m-windw', Math.abs(ww) >= 1 && (v || 0) > 3 ? (ww > 0 ? '+' : '−') + Math.round(Math.abs(ww)) + ' W' : '');
+  } else wc.hidden = true;
+  const bp = $('m-bike'), bc = ride && ride.bike;
+  if (!match.route || !ride || !ride.started) { bp.hidden = true; return; }
+  bp.hidden = false;
+  if (!w) { bp.className = 'pill neutral'; set(bp, 'Bike check · no weather'); return; }
+  if (!bc || bc.n < 90) { bp.className = 'pill neutral'; set(bp, `Bike check · ${bc ? bc.n : 0}/90 s`); return; }
+  const ex = bc.excess; bp.className = 'pill ' + BikeCheck.cls(ex);
+  set(bp, `Bike ${ex >= 0 ? '+' : '−'}${Math.abs(ex).toFixed(0)} W`);
+}
+
 /* ---------------- map animation loop ---------------- */
 const mapState = { s: null, lat: null, lon: null, head: 0, next: null, warn: false, lastT: 0 };
 function loop(ts) {
@@ -497,6 +579,10 @@ function loop(ts) {
     if (g.head != null) mapState.head = g.head; mapState.s = null;
   } else return;
   const sec = r && match.s != null ? r.sections[r.sectionAt(match.s)] : null;
+  const w = W(); const wb = $('windb');
+  if (w && w.ws > 0.2) { wb.hidden = false; $('windb-a').setAttribute('transform', `rotate(${(w.wd + 180 - mapv.bear).toFixed(1)})`);
+    const hd = travelHead(), hc = hd != null ? headComp(w, hd) : 0; set('windb-t', Math.round(w.ws * 3.6) + ' km/h'); wb.className = hc > 1 ? 'head' : hc < -1 ? 'tail' : ''; }
+  else wb.hidden = true;
   mapv.frame({ lat: mapState.lat, lon: mapState.lon, head: mapState.head, s: r && match.s != null ? mapState.s : null, v, lapEnd: sec ? sec.s1 : null, next: mapState.next, warn: mapState.warn }, dt * 2);
   if (!(loop.n = ((loop.n || 0) + 1) % 4)) mapv.drawAhead(r && match.s != null ? r : null, mapState.s, mapState.next, sec ? sec.s1 : null, mapState.warn);
 }
@@ -506,7 +592,13 @@ function renderGarage() {
   const r = match.route;
   $('g-gps').className = gpsSeen ? 'ok' : '';
   set('g-route', r ? `On the commute · ${r.dir === 'AM' ? 'morning' : 'evening'}, ${r.from} → ${r.to}` : gpsSeen ? 'GPS ready · free ride, off the commute' : 'Waiting for GPS…');
+  const w = W();
+  set('g-wx', w ? `${w.T.toFixed(1)} °C · wind ${compass(w.wd)} ${Math.round(w.ws * 3.6)} km/h${w.gust ? ', gusts ' + Math.round(w.gust * 3.6) : ''}` : 'No weather yet · needs a connection once');
+  set('g-wxs', w ? (demo ? w.src : `${w.src}, ${new Date(w.t).getHours()}:${pad(new Date(w.t).getMinutes())}`) : '');
   if (routes.AM) { set('g-recam', fmtT(routes.AM.record.time)); set('g-recpm', fmtT(routes.PM.record.time)); }
+  const c = chainNow(), cs = chainState(c);
+  set('g-chn', c.name); set('g-chs', `${Math.round(c.mw / 1000)} / ${S.chainKm} km${cs === 'good' ? ' since wax' : ' · ' + chainWord(c).toLowerCase()}`);
+  $('g-chm').style.width = Math.min(100, c.mw / (S.chainKm * 10)) + '%'; $('g-chain').className = 'chainline ' + cs;
   const t = now();
   for (const k of ['power', 'hr', 'speed']) {
     const se = sensors[k], tile = document.querySelector(`.stile[data-s="${k}"]`);
@@ -530,6 +622,8 @@ document.querySelectorAll('.stile').forEach(el => el.addEventListener('click', a
 }));
 $('b-ride').addEventListener('click', () => { stopDemo(); newRide(); enterRide(); });
 $('b-demo').addEventListener('click', () => startDemo(S.demoSpeed));
+$('g-chain').addEventListener('click', () => { menuPane = 'chain'; openMenu(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) chainCredit(true); });
 
 /* ---------------- menu ---------------- */
 let menuPane = 'screens';
@@ -563,6 +657,8 @@ function pane(p) {
     $('mm-fin').addEventListener('click', () => { closeMenu(); if (ride && ride.started) finishRide(false); else toast('No ride running'); });
   }
   if (p === 'sensors') paneSensors();
+  if (p === 'bike') paneBike();
+  if (p === 'chain') paneChain();
   if (p === 'targets') {
     el.innerHTML = `<h2>Commute power band</h2><div class="rowset">${stepper('Lower limit', 'watts, 30 s average', 'bandLo', 5, 50, 600)}${stepper('Upper limit', 'watts, 30 s average', 'bandHi', 5, 50, 600)}</div>
       <h2>Cadence</h2><div class="rowset">${stepper('Lower', 'rpm', 'cadLo', 1, 50, 120)}${stepper('Upper', 'rpm', 'cadHi', 1, 50, 130)}</div>
@@ -592,6 +688,62 @@ function pane(p) {
     $('r-garage').addEventListener('click', () => { closeMenu(); stopDemo(); ride = null; ivStop(); show('garage'); });
     $('r-reset').addEventListener('click', () => { localStorage.removeItem('hud.bests'); toast('Saved bests cleared · reloads with built-in bests'); setTimeout(() => location.reload(), 1200); });
   }
+}
+function paneBike() {
+  const el = $('pane'), bc = ride && ride.bike, w = W(), ex = bc && bc.n >= 90 ? bc.excess : null;
+  const f1 = v => (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(1) + ' W';
+  const cn = c => { const x = bc && bc.canalExcess(c); return x ? `${f1(x.ex)} <span class="lbl">(${x.n} s)</span>` : '–'; };
+  el.innerHTML = `<h2>Live bike check</h2>
+    <div class="bikehero"><div><span class="num ${ex == null ? '' : ex < 6 ? 's-on' : ex < 12 ? 'c-amber' : 's-high'}">${ex == null ? '–' : f1(ex).replace(' W', '')}</span><span class="unit">W</span></div>
+      <div class="fl"><b>${ex == null ? 'Collecting' : (v => v[0].toUpperCase() + v.slice(1))(BikeCheck.verdict(ex))}</b>${bc ? bc.n + ' steady canal seconds' : 'Starts on the commute canals'}${ex != null && bc.recentExcess != null ? ' · last 5 min ' + f1(bc.recentExcess) : ''}</div></div>
+    <div class="rowset">
+      <div class="field"><div class="fl"><b>Netekanaal</b>vs best bike</div><div>${cn('Nete')}</div></div>
+      <div class="field"><div class="fl"><b>Albertkanaal</b>vs best bike</div><div>${cn('Albert')}</div></div>
+      <div class="field"><div class="fl"><b>P@45 this ride</b>8 °C morning-equivalent</div><div class="num" style="font-size:26px">${bc && bc.p45n != null && bc.n >= 90 ? Math.round(bc.p45n) + ' W' : '–'}</div></div>
+      <div class="field"><div class="fl"><b>References</b>best 24–26 Nov · 1–4 Dec · 4–10 Nov</div><div class="num" style="font-size:20px;color:var(--dim)">202 · 215 · 223</div></div>
+    </div>
+    <h2>Conditions used</h2>
+    <p class="note">${w ? `${w.T.toFixed(1)} °C, ${Math.round(w.p)} hPa, wind ${w.ws.toFixed(1)} m/s from ${compass(w.wd)} (${w.src}${demo ? '' : ', ' + new Date(w.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})` : 'No weather yet: the check needs one weather reading, which the app fetches when it has a connection.'}</p>
+    <div class="rowset">${stepper('Rider weight', 'kg, without the bike (26.2 kg)', 'weight', 0.5, 50, 150, v => v.toFixed(1))}<button class="btn" id="b-wx">Update weather now</button></div>
+    <p class="note">Same model as your ride reports: only steady canal seconds count (over 32 km/h, over 120 W, steady speed and heading), with the wind at 0.2 × the open wind and air density from the weather. Positive means more watts than the best bike of 24–26 November needed in these conditions. Scatter is about ±6 W per ride, so one ride is a hint and three rides are a verdict.</p>`;
+  bindSteppers();
+  $('b-wx').addEventListener('click', async () => { set('b-wx', 'Fetching…'); await refreshWeather(); paneBike(); });
+}
+let chainArm = null; // two-tap confirm for "Waxed" and "Fit"
+function paneChain() {
+  const el = $('pane'), c = chainNow(), cs = chainState(c), kmS = m => Math.round(m / 1000).toLocaleString('nl-BE');
+  const esc = s => String(s).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
+  const arm = (k, i) => chainArm && chainArm.k === k && chainArm.i === i && now() - chainArm.t < 4000;
+  el.innerHTML = `<h2>Fitted now</h2>
+    <div class="chero ${cs}"><div class="ch-l"><span class="num">${kmS(c.mw)}</span><span class="unit">km</span></div>
+      <div class="ch-m"><b>${esc(c.name)} · ${chainWord(c)}</b><span>${c.waxed ? 'Waxed ' + dayStr(c.waxed) : 'No wax logged yet'} · re-wax every ${S.chainKm} km · ${kmS(c.m)} km in total</span><div class="meter ${cs}"><i style="width:${Math.min(100, c.mw / (S.chainKm * 10))}%"></i></div></div>
+      <div class="step"><button data-adj="-5">−</button><button data-adj="5">+</button></div></div>
+    <h2>Your chains</h2>
+    <div class="rowset">${CH.list.map((x, i) => `<div class="field chf${i === CH.fitted ? ' on' : ''}"><div class="fl"><b data-ren="${i}">${esc(x.name)}${i === CH.fitted ? ' <span class="tagf">fitted</span>' : ''}</b>${kmS(x.mw)} km since wax · ${x.waxed ? 'waxed ' + dayStr(x.waxed) : 'not waxed yet'}<br>${kmS(x.m)} km total · ${x.log.length} wax${x.log.length === 1 ? '' : 'es'}</div>
+      <div class="cbtns">${i === CH.fitted ? '' : `<button class="btn small" data-fit="${i}">${arm('fit', i) ? 'Tap to confirm' : 'Fit'}</button>`}<button class="btn small" data-wax="${i}">${arm('wax', i) ? 'Tap to confirm' : 'Waxed'}</button></div></div>`).join('')}
+      ${CH.list.length < 4 ? '<button class="btn" id="ch-add">Add a chain</button>' : ''}</div>
+    <div class="rowset">${stepper('Re-wax every', 'km on the bike', 'chainKm', 50, 100, 2000)}</div>
+    <p class="note">Counts the distance this app records while you ride, on whichever chain is marked fitted (demo rides don't count). Tap a chain's name to rename it, use − and + to correct the fitted chain by 5 km (for a ride recorded only on the Garmin, say), and tap "Waxed" when one comes out of the Memmert. The interval is yours to tune: start at ${S.chainKm} km and adjust once you see how the Silca wax holds up in the closed chain path.</p>`;
+  bindSteppers();
+  el.querySelectorAll('[data-adj]').forEach(b => b.addEventListener('click', () => { const d = +b.dataset.adj * 1000; c.mw = Math.max(0, c.mw + d); c.m = Math.max(0, c.m + d); saveCH(); paneChain(); renderGarage(); }));
+  el.querySelectorAll('[data-wax]').forEach(b => b.addEventListener('click', () => {
+    const i = +b.dataset.wax;
+    if (!arm('wax', i)) { chainArm = { k: 'wax', i, t: now() }; paneChain(); return; }
+    const x = CH.list[i]; x.log.push({ t: Date.now(), at: Math.round(x.m), ran: Math.round(x.mw) }); if (x.log.length > 60) x.log.shift();
+    x.mw = 0; x.waxed = Date.now(); chainArm = null; saveCH(); toast(x.name + ' waxed · counter back to 0', 'ok'); paneChain(); renderGarage();
+  }));
+  el.querySelectorAll('[data-fit]').forEach(b => b.addEventListener('click', () => {
+    const i = +b.dataset.fit;
+    if (!arm('fit', i)) { chainArm = { k: 'fit', i, t: now() }; paneChain(); return; }
+    chainCredit(true); CH.fitted = i; chainArm = null; saveCH(); toast(CH.list[i].name + ' is now fitted', 'ok'); paneChain(); renderGarage();
+  }));
+  el.querySelectorAll('[data-ren]').forEach(b => b.addEventListener('click', () => {
+    const i = +b.dataset.ren, inp = document.createElement('input');
+    inp.className = 'chname'; inp.value = CH.list[i].name; inp.maxLength = 24; b.replaceWith(inp); inp.focus(); inp.select();
+    const done = () => { const v = inp.value.trim(); if (v) CH.list[i].name = v; saveCH(); paneChain(); renderGarage(); };
+    inp.addEventListener('blur', done, { once: true }); inp.addEventListener('keydown', e => { if (e.key === 'Enter') inp.blur(); });
+  }));
+  const add = $('ch-add'); if (add) add.addEventListener('click', () => { CH.list.push(newChain('Chain ' + 'ABCD'[CH.list.length])); saveCH(); paneChain(); });
 }
 function paneSensors() {
   const el = $('pane');
@@ -627,6 +779,15 @@ function showSummary() {
   const dist = r && ride.full ? r.total : ride.dist;
   set('s-dist', (dist / 1000).toFixed(1)); set('s-v', (dist / ride.total * 3.6).toFixed(1));
   set('s-w', ride.pwN ? Math.round(ride.pwSum / ride.pwN) : '–'); set('s-hr', ride.hrN ? Math.round(ride.hrSum / ride.hrN) : '–');
+  const bc = ride.bike, ex = bc && bc.n >= 90 ? bc.excess : null;
+  set('s-bike', ex == null ? '–' : (ex >= 0 ? '+' : '−') + Math.abs(ex).toFixed(1));
+  $('s-bike').className = 'num ' + (ex == null ? '' : ex < 6 ? 's-on' : ex < 12 ? 'c-amber' : 's-high');
+  const cap = x => x ? x[0].toUpperCase() + x.slice(1) : x, f1 = v => (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(1);
+  const ne = bc && bc.canalExcess('Nete'), al = bc && bc.canalExcess('Albert');
+  set('s-bikev', ex == null ? (bc ? 'Too few steady canal seconds' : 'Off the commute, no check') : cap(BikeCheck.verdict(ex)));
+  set('s-bikes', ex == null ? 'Needs 90 s of steady riding on the canals' : `${ne ? 'Netekanaal ' + f1(ne.ex) : ''}${ne && al ? ' · ' : ''}${al ? 'Albertkanaal ' + f1(al.ex) : ''} · P@45 ${Math.round(bc.p45n)} W · ${bc.n} s`);
+  const wa = ride.windN ? ride.windSum / ride.windN : null;
+  set('s-wind', wa == null ? '–' : Math.abs(wa) < 0.5 ? 'Calm' : Math.round(Math.abs(wa) * 3.6) + ' km/h'); set('s-windv', wa == null || Math.abs(wa) < 0.5 ? 'on average' : wa > 0 ? 'avg headwind' : 'avg tailwind');
   $('s-laps').innerHTML = ride.laps.filter(l => l.time > 5).map(l => `<tr><td>${l.no}. ${l.name}${l.partial && l.k != null ? ' <span class="lbl">(part)</span>' : ''}</td><td><span class="num">${fmtT(l.time)}</span></td><td class="${l.newBest ? 'best' : ''}">${l.delta != null ? (l.newBest ? 'best ' : '') + fmtD(l.delta) : '–'}</td><td>${l.avgW != null ? l.avgW : '–'}</td><td>${l.dist > 0 ? (l.dist / l.time * 3.6).toFixed(1) : '–'}</td></tr>`).join('');
   sm.hidden = false;
 }
@@ -644,6 +805,7 @@ async function boot() {
   renderGarage();
   for (const k in sensors) sensors[k].restore().catch(() => {});
   setInterval(() => { if (!demo) second(); }, 1000);
+  if (!qs.get('demo')) { refreshWeather(); setInterval(refreshWeather, 10 * 60e3); }
   requestAnimationFrame(loop);
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
   // test hooks: ?demo=10&seek=1800&screen=scr-map
