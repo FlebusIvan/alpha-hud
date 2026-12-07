@@ -3,7 +3,7 @@ import { Sensor } from './ble.js';
 import { MapView, corridorTiles, TILEJSON } from './map.js';
 import { BikeCheck, fetchWeather, headComp, windWatts, compass, BIKE } from './physics.js';
 
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 const $ = id => document.getElementById(id);
 const stage = $('stage');
 const qs = new URLSearchParams(location.search);
@@ -192,13 +192,19 @@ function closeLap(t, sEnd) {
   }
   if (!lap.final) toast(`${lap.name} ${fmtT(lap.time)}${lap.delta != null ? ' · ' + fmtD(lap.delta) : ''}${lap.avgW != null ? ' · ' + lap.avgW + ' W' : ''}${lap.newBest ? ' · best lap!' : ''}`, lap.newBest || (lap.delta != null && lap.delta < 0) ? 'ok' : '');
 }
+let lastManual = -1e12;
 function manualLap() {
-  if (!ride || !ride.started || (match.route && match.s != null)) return;
-  const t = now(); closeLap(t, null); openLap(t, null); toast('Lap ' + ride.laps.length, 'ok');
+  if (!ride || !ride.started || ride.done) { toast('Laps start once you are rolling'); return; }
+  if (Date.now() - lastManual < 3000) return; lastManual = Date.now();   // ignore a double tap
+  const t = now();
+  const cur = ride.laps[ride.laps.length - 1], s = match.route && match.s != null ? match.s : null;
+  if (cur && cur.k != null) cur.partial = true;   // a canal section cut short is never a best lap
+  closeLap(t, s); openLap(t, s);
 }
 function finishRide(auto) {
   if (!ride || !ride.started || ride.done) return;
   const t = now(); const last = ride.laps[ride.laps.length - 1]; if (last) last.final = true;
+  if (last && last.k != null && (match.s == null || match.s < last.s1 - 150)) last.partial = true;   // finished mid-section: not a best lap
   closeLap(t, match.s); ride.done = true; ride.tEnd = t;
   const r = match.route; ride.total = (t - ride.t0) / 1000;
   if (r && ride.sStart != null && ride.sStart < 400 && match.s != null && match.s > r.total - 150) {
@@ -651,7 +657,7 @@ function pane(p) {
     el.innerHTML = `<h2>Go to</h2><div class="rowset" style="grid-template-columns:repeat(3,minmax(0,1fr))">
       <button class="btn" data-go="scr-main">Commute</button><button class="btn" data-go="scr-map">Map</button><button class="btn" data-go="scr-int">Intervals</button></div>
       <h2>Ride</h2><div class="rowset"><button class="btn" id="mm-lap">Manual lap</button><button class="btn warn" id="mm-fin">Finish ride</button></div>
-      <p class="note">Swipe left or right for the next screen. Laps split automatically at the canal sections on the commute, and every ${S.autolapKm} km elsewhere. Off the commute you can also tap the lap card for a manual lap.</p>`;
+      <p class="note">Swipe left or right for the next screen. Laps split automatically at the canal sections on the commute, and every ${S.autolapKm} km elsewhere. The LAP button on the map (or a tap on the lap card) splits a lap anywhere; on the commute the canal laps still split by themselves.</p>`;
     el.querySelectorAll('[data-go]').forEach(b => b.addEventListener('click', () => { closeMenu(); if (!ride) newRide(); show(b.dataset.go); }));
     $('mm-lap').addEventListener('click', () => { closeMenu(); manualLap(); });
     $('mm-fin').addEventListener('click', () => { closeMenu(); if (ride && ride.started) finishRide(false); else toast('No ride running'); });
@@ -659,6 +665,7 @@ function pane(p) {
   if (p === 'sensors') paneSensors();
   if (p === 'bike') paneBike();
   if (p === 'chain') paneChain();
+  if (p === 'notes') paneNotes();
   if (p === 'targets') {
     el.innerHTML = `<h2>Commute power band</h2><div class="rowset">${stepper('Lower limit', 'watts, 30 s average', 'bandLo', 5, 50, 600)}${stepper('Upper limit', 'watts, 30 s average', 'bandHi', 5, 50, 600)}</div>
       <h2>Cadence</h2><div class="rowset">${stepper('Lower', 'rpm', 'cadLo', 1, 50, 120)}${stepper('Upper', 'rpm', 'cadHi', 1, 50, 130)}</div>
@@ -789,9 +796,94 @@ function showSummary() {
   const wa = ride.windN ? ride.windSum / ride.windN : null;
   set('s-wind', wa == null ? '–' : Math.abs(wa) < 0.5 ? 'Calm' : Math.round(Math.abs(wa) * 3.6) + ' km/h'); set('s-windv', wa == null || Math.abs(wa) < 0.5 ? 'on average' : wa > 0 ? 'avg headwind' : 'avg tailwind');
   $('s-laps').innerHTML = ride.laps.filter(l => l.time > 5).map(l => `<tr><td>${l.no}. ${l.name}${l.partial && l.k != null ? ' <span class="lbl">(part)</span>' : ''}</td><td><span class="num">${fmtT(l.time)}</span></td><td class="${l.newBest ? 'best' : ''}">${l.delta != null ? (l.newBest ? 'best ' : '') + fmtD(l.delta) : '–'}</td><td>${l.avgW != null ? l.avgW : '–'}</td><td>${l.dist > 0 ? (l.dist / l.time * 3.6).toFixed(1) : '–'}</td></tr>`).join('');
+  const sn = $('s-notes'); sn.hidden = !NOTES.length; set(sn, NOTES.length === 1 ? 'Send 1 note to Claude' : `Send ${NOTES.length} notes to Claude`);
   sm.hidden = false;
 }
 $('s-done').addEventListener('click', () => { $('summary').hidden = true; stopDemo(); ride = null; ivStop(); show('garage'); });
+
+
+/* ---------------- voice notes ---------------- */
+const NOTES = loadJSON('hud.notes', []);
+const saveNotes = () => { saveJSON('hud.notes', NOTES); const c = $('b-mic-n'); if (c) { c.hidden = !NOTES.length; set(c, NOTES.length); } };
+const escH = x => String(x).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const hhmm = ts => new Date(ts).toLocaleTimeString('nl-BE', { hour: '2-digit', minute: '2-digit' });
+let recOn = false, recAcc = '', recSess = '', recInt = '', recObj = null, recT0 = 0, recCtx = null;
+function micToggle() {
+  if (recOn) { recOn = false; if (recObj) { try { recObj.stop(); } catch (e) { finishNote(); } } else finishNote(); return; }
+  if (!SR) { toast('Voice notes need Chrome on Android', 'err'); return; }
+  recOn = true; recAcc = recSess = recInt = ''; recT0 = Date.now();
+  const g = live.gps;
+  recCtx = { t: Date.now(), km: ride && ride.started ? Math.round(ride.dist / 100) / 10 : null, lat: g ? +g.lat.toFixed(5) : null, lon: g ? +g.lon.toFixed(5) : null, ride: ride && ride.started && !demo ? ride.t0 : null };
+  micUI(true); startSess();
+}
+function startSess() {
+  const r = new SR(); recObj = r; recSess = recInt = '';
+  r.lang = S.voiceLang || 'en-US'; r.continuous = true; r.interimResults = true; r.maxAlternatives = 1;
+  r.onresult = e => {
+    let fin = '', int = '';
+    for (let i = 0; i < e.results.length; i++) { const x = e.results[i]; if (x.isFinal) fin += x[0].transcript + ' '; else int += x[0].transcript; }
+    recSess = fin.trim(); recInt = int.trim();
+    const all = [recAcc, recSess, recInt].filter(Boolean).join(' ');
+    set('vnote-t', all ? (all.length > 150 ? '…' + all.slice(-150) : all) : 'Listening…');
+  };
+  r.onerror = e => {
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { recOn = false; toast('Microphone not allowed · check the app permission', 'err'); }
+    else if (e.error === 'network') { recOn = false; toast('Voice notes need mobile data', 'err'); }
+  };
+  r.onend = () => {
+    recAcc = [recAcc, recSess, recInt].filter(Boolean).join(' '); recSess = recInt = ''; recObj = null;
+    // Android stops listening after a pause: keep going until you tap again (3 min at most)
+    if (recOn && Date.now() - recT0 < 180000) { try { startSess(); return; } catch (e) {} }
+    recOn = false; finishNote();
+  };
+  r.start();
+}
+function finishNote() {
+  micUI(false); const txt = recAcc.trim(); recAcc = '';
+  if (!txt) { toast('Nothing heard'); return; }
+  NOTES.push(Object.assign({}, recCtx, { text: txt })); saveNotes();
+  toast(`Note saved · ${NOTES.length} waiting for Claude`, 'ok');
+}
+function micUI(on) { $('b-mic').classList.toggle('rec', on); $('vnote').hidden = !on; if (on) set('vnote-t', 'Listening…'); }
+function notesText(list) {
+  const days = {};
+  list.forEach(n => { const d = new Date(n.t).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' }); (days[d] = days[d] || []).push(n); });
+  return 'Voice notes I recorded on the velomobile:\n' + Object.entries(days).map(([d, ns]) => '\n' + d + '\n' + ns.map(n => `- ${hhmm(n.t)}${n.km != null ? ' (km ' + n.km.toFixed(1) + ')' : ''}: ${n.text}`).join('\n')).join('\n');
+}
+async function shareNotes() {
+  if (!NOTES.length) { toast('No notes yet'); return; }
+  const text = notesText(NOTES);
+  if (navigator.share) {
+    try { await navigator.share({ title: 'Ride notes', text }); toast('Sent · clear them under Menu → Notes when done', 'ok'); return; }
+    catch (e) { if (e && e.name === 'AbortError') return; }
+  }
+  try { await navigator.clipboard.writeText(text); toast('Notes copied · paste them into Claude', 'ok'); } catch (e) { toast('Could not share the notes', 'err'); }
+}
+function paneNotes() {
+  const el = $('pane'), lang = S.voiceLang || 'en-US';
+  el.innerHTML = `<h2>Voice notes · ${NOTES.length}</h2>
+    ${NOTES.length ? `<div class="nlist">${NOTES.slice().reverse().map(n => `<div class="field"><b>${escH(n.text)}</b><span>${dayStr(n.t)} ${hhmm(n.t)}${n.km != null ? ' · km ' + n.km.toFixed(1) : ''}</span></div>`).join('')}</div>`
+      : '<p class="note">No notes yet. On the map screen tap NOTE, talk, and tap it again to stop. Each note is kept here until you clear it.</p>'}
+    <div class="rowset"><button class="btn go" id="n-send">Send to Claude</button><button class="btn warn" id="n-clear">Clear all notes</button></div>
+    <p class="note">Send opens Android's share menu: pick the Claude app and the notes land in a new chat, with time and km for each one.</p>
+    <h2>Speech language</h2>
+    <div class="rowset">${[['en-US', 'English'], ['nl-BE', 'Nederlands']].map(([k, v]) => `<button class="btn small" data-lang="${k}" style="${lang === k ? 'border-color:var(--cyan)' : ''}">${v}</button>`).join('')}</div>
+    <p class="note">The phone turns your speech into text while you talk, so it needs mobile data. It keeps listening through pauses until you tap NOTE again (3 minutes at most).</p>`;
+  $('n-send').addEventListener('click', shareNotes);
+  let armed = false;
+  $('n-clear').addEventListener('click', e => {
+    if (!NOTES.length) return;
+    if (!armed) { armed = true; e.currentTarget.textContent = 'Tap again to clear'; return; }
+    NOTES.length = 0; saveNotes(); paneNotes(); toast('Notes cleared');
+  });
+  el.querySelectorAll('[data-lang]').forEach(b => b.addEventListener('click', () => { S.voiceLang = b.dataset.lang; saveS(); paneNotes(); }));
+}
+$('b-mic').addEventListener('click', micToggle);
+$('b-lap').addEventListener('click', manualLap);
+$('s-notes').addEventListener('click', shareNotes);
+setInterval(() => { $('b-lap').classList.toggle('dim', !(ride && ride.started && !ride.done)); }, 500);
+saveNotes();
 
 /* ---------------- boot ---------------- */
 async function boot() {
