@@ -1,5 +1,5 @@
 // Alpha HUD service worker: app shell offline, map tiles and libraries cached as they are used.
-const SHELL = 'hud-shell-v1.2.0';
+const SHELL = 'hud-shell-v1.3.0';
 const RUNTIME = 'hud-runtime-v1';
 const FILES = ['./', 'index.html', 'js/app.js', 'js/route.js', 'js/ble.js', 'js/map.js', 'js/physics.js', 'data/route.json', 'data/demo.json', 'data/demo_pm.json', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(SHELL).then(c => c.addAll(FILES)).then(() => self.skipWaiting())); });

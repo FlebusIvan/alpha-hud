@@ -225,6 +225,19 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
 .laps td{font-size:15px;text-align:right;padding:7px 6px;border-bottom:1px solid var(--line);white-space:nowrap}
 .laps td .num{font-size:22px}
 .laps .best{color:var(--green);font-weight:600}
+/* ---------- map buttons: lap + voice note ---------- */
+.mbtns{position:absolute;right:10px;bottom:40px;display:flex;flex-direction:column;gap:10px;z-index:5}
+.mbtn{appearance:none;width:66px;height:66px;border-radius:50%;border:1.5px solid var(--line2);background:rgba(14,18,20,.93);color:var(--ink);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font:700 11px var(--txt);letter-spacing:.06em;padding:0;cursor:pointer;position:relative;transition:transform .12s,opacity .3s}
+.mbtn svg{width:24px;height:24px}
+.mbtn:active{transform:scale(.92)}
+.mbtn.dim{opacity:.35}
+.mbtn.rec{background:var(--rose);border-color:var(--rose);color:#2a0a10;animation:recp 1.2s ease-in-out infinite}
+@keyframes recp{50%{box-shadow:0 0 0 9px rgba(251,113,133,.22)}}
+.mbtn .cnt{position:absolute;top:-3px;right:-3px;min-width:18px;height:18px;border-radius:9px;background:var(--amber);color:#1c1303;font:700 11px var(--txt);display:flex;align-items:center;justify-content:center;padding:0 4px}
+#vnote{position:absolute;left:12px;bottom:34px;right:88px;background:rgba(14,18,20,.95);border:1px solid #5b1a26;border-radius:12px;padding:7px 11px;font-size:14px;line-height:1.35;color:var(--ink);z-index:5}
+#vnote b{color:var(--rose);font-weight:700;margin-right:6px;font-size:12px;letter-spacing:.04em}
+.nlist{display:flex;flex-direction:column;gap:8px}
+.nlist .field{display:block}.nlist .field b{display:block;font-weight:500;font-size:14px;line-height:1.4;color:var(--ink)}.nlist .field span{font-size:12px;color:var(--dim)}
 #toast{position:absolute;left:50%;top:8px;transform:translate(-50%,-60px);z-index:30;background:#151b1f;border:1px solid var(--line2);color:var(--ink);font-size:14px;font-weight:500;padding:7px 14px;border-radius:999px;transition:transform .3s ease;white-space:nowrap;display:flex;gap:8px;align-items:center}
 #toast.show{transform:translate(-50%,0)}
 #toast i{width:8px;height:8px;border-radius:50%;background:var(--amber)}
@@ -349,6 +362,11 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
       <div id="windb" hidden><svg viewBox="-15 -15 30 30" aria-hidden="true"><circle r="14" fill="#0e1214" stroke="#1a2226" stroke-width="1.5"/><g id="windb-a"><path d="M0 -9 L5.5 1 L1.8 0 L1.8 9 L-1.8 9 L-1.8 0 L-5.5 1 Z" fill="#cbd5e1"/></g></svg><span id="windb-t"></span></div>
       <div id="scale"><i id="scale-bar" style="width:48px"></i><span id="scale-t">200 m</span></div>
       <div class="ovl" id="m-lapend"></div>
+      <div class="mbtns">
+        <button class="mbtn dim" id="b-lap" aria-label="Lap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 21V4h12l-2.5 4.5L17 13H5"/></svg>LAP</button>
+        <button class="mbtn" id="b-mic" aria-label="Voice note"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></svg>NOTE<span class="cnt" id="b-mic-n" hidden>0</span></button>
+      </div>
+      <div id="vnote" hidden><b>REC</b><span id="vnote-t">Listening…</span></div>
     </div>
     <div class="card ahead"><span>Next 1 km</span><canvas id="aheadcv"></canvas><span id="ahead-r">1 km</span></div>
   </div>
@@ -404,6 +422,7 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
     <button data-p="targets">Targets</button>
     <button data-p="workout">Intervals</button>
     <button data-p="map">Offline map</button>
+    <button data-p="notes">Notes</button>
     <span class="sp"></span>
     <button data-p="ride">Ride</button>
     <button id="menu-close" style="color:var(--cyan)">Close</button>
@@ -425,7 +444,7 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
       <div><span>Avg power</span><b class="num" id="s-w">198</b> <span style="display:inline">W</span></div>
       <div><span>Avg heart rate</span><b class="num" id="s-hr">131</b> <span style="display:inline">bpm</span></div>
     </div>
-    <button class="btn small" id="s-done">Done</button>
+    <div style="display:flex;gap:8px"><button class="btn small" id="s-notes" hidden>Send notes to Claude</button><button class="btn small" id="s-done">Done</button></div>
   </div>
   <div class="sumR">
   <div class="card laps"><table><thead><tr><th>Lap</th><th>Time</th><th>vs best</th><th>Avg W</th><th>Avg km/h</th></tr></thead><tbody id="s-laps"></tbody></table></div>
