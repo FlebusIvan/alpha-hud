@@ -206,9 +206,19 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
 .sumL .num.tt{font-size:110px;line-height:.85}
 .stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
 .stats div{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:6px 10px}
-.stats .num{font-size:30px;line-height:1}
+.stats .num{font-size:28px;line-height:1}
+.stats small{display:block;font-size:11px;color:var(--dim);line-height:1.25;margin-top:2px}
 .stats span{display:block;font-size:12px;color:var(--dim)}
-.laps{padding:10px 14px;display:flex;flex-direction:column;min-height:0}
+.laps{padding:10px 14px;display:flex;flex-direction:column;min-height:0;flex:1}
+.sumR{display:flex;flex-direction:column;gap:10px;min-height:0}
+.sbike{padding:10px 16px;display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:16px;align-items:center}
+.sbike .sb-l{display:flex;flex-direction:column}
+.sbike .sb-l .num{font-size:44px;line-height:1}
+.sbike .sb-l .unit{font-size:18px}
+.sbike .sb-m{display:flex;flex-direction:column;gap:3px;font-size:13px;color:var(--dim);border-left:1px solid var(--line);padding-left:16px;min-width:0}
+.sbike .sb-m b{font-size:16px;color:var(--ink);font-weight:600}
+.sbike .sb-r{display:flex;flex-direction:column;gap:2px;text-align:right;font-size:12px;color:var(--dim)}
+.sbike .sb-r b{font-size:16px;color:var(--ink);font-weight:600;white-space:nowrap}
 .laps table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
 .laps th{font-size:12px;color:var(--dim);font-weight:500;text-align:right;padding:4px 6px;border-bottom:1px solid var(--line)}
 .laps th:first-child,.laps td:first-child{text-align:left}
@@ -219,6 +229,49 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
 #toast.show{transform:translate(-50%,0)}
 #toast i{width:8px;height:8px;border-radius:50%;background:var(--amber)}
 #toast.ok i{background:var(--green)}#toast.err i{background:var(--rose)}
+
+/* wind + bike check */
+.strip .mid{display:flex;gap:10px;align-items:center;min-width:0}
+.wchip{display:flex;align-items:center;gap:6px;font-size:14px;color:var(--dim);white-space:nowrap;padding:3px 10px 3px 6px;border-radius:999px;background:#11171a}
+.wchip svg{width:18px;height:18px;flex:none}
+.wchip path{fill:var(--dim)}
+.wchip b{font-weight:600;color:var(--ink)}
+.wchip.head{background:#2a1218;color:#fda4af}.wchip.head path{fill:var(--rose)}.wchip.head b{color:var(--rose)}
+.wchip.tail{background:#0f2418;color:#86efac}.wchip.tail path{fill:var(--green)}.wchip.tail b{color:var(--green)}
+.pill.warn{background:var(--amber-bg);color:var(--amber)}
+.c-amber{color:var(--amber)!important}
+.track .wseg{top:0;bottom:0;border-radius:0}
+#windb{position:absolute;right:10px;top:46px;width:30px;display:flex;flex-direction:column;align-items:center;gap:1px}
+#windb svg{width:30px;height:30px}
+#windb span{font-size:9.5px;color:var(--dim);white-space:nowrap;background:rgba(7,9,10,.75);padding:0 3px;border-radius:4px;font-variant-numeric:tabular-nums}
+#windb.head span{color:var(--rose)}#windb.tail span{color:var(--green)}
+#windb.head path{fill:var(--rose)}#windb.tail path{fill:var(--green)}
+.bikehero{display:flex;align-items:center;gap:18px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:10px 18px}
+.bikehero .num{font-size:64px;line-height:1}
+.bikehero .unit{font-size:24px;margin-left:4px}
+.bikehero .fl{font-size:13px;color:var(--dim);line-height:1.45}
+.bikehero .fl b{display:block;color:var(--ink);font-size:17px;font-weight:600}
+.wxline{display:flex;flex-direction:column;gap:2px;margin-top:12px;font-size:14px}
+.wxline small{font-size:12px;color:var(--dim2)}
+/* chain log */
+.chainline{appearance:none;border:0;background:none;color:inherit;font:inherit;text-align:left;padding:0;margin-top:12px;display:flex;flex-direction:column;gap:6px;width:100%;cursor:pointer}
+.cl-t{display:flex;justify-content:space-between;align-items:baseline;gap:10px;font-size:13px;color:var(--dim);min-width:0}
+.cl-t b{color:var(--ink);font-size:14px;font-weight:600;white-space:nowrap}
+.cl-t span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chainline .meter{height:6px}
+.meter.good i{background:var(--green)}.meter.warn i{background:var(--amber)}.meter.bad i{background:var(--rose)}
+.chainline.warn .cl-t span{color:var(--amber)}.chainline.bad .cl-t span{color:var(--rose)}
+.chainline.good .meter i{background:var(--green)}.chainline.warn .meter i{background:var(--amber)}.chainline.bad .meter i{background:var(--rose)}
+.chero{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:18px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:10px 18px}
+.chero .num{font-size:64px;line-height:1}.chero .unit{font-size:24px;margin-left:4px}
+.chero.warn .num{color:var(--amber)}.chero.bad .num{color:var(--rose)}
+.ch-m{display:flex;flex-direction:column;gap:5px;font-size:13px;color:var(--dim);line-height:1.4;min-width:0}
+.ch-m b{color:var(--ink);font-size:17px;font-weight:600}
+.chf{align-items:center}.chf.on{border-color:#1d3a2a}
+.chf .fl b{cursor:pointer;text-decoration:underline dotted var(--dim2);text-underline-offset:4px}
+.tagf{font-size:11px;font-weight:600;color:var(--green);background:var(--green-bg);padding:1px 7px;border-radius:999px;margin-left:4px;text-decoration:none;display:inline-block}
+.cbtns{display:flex;flex-direction:column;gap:6px;flex:none}.cbtns .btn{width:auto;min-width:112px;height:36px}
+.chname{font:600 14px var(--txt);color:var(--ink);background:#141a1d;border:1px solid var(--cyan);border-radius:8px;padding:4px 8px;width:100%;max-width:200px;margin-bottom:2px}
 #demo-badge{position:absolute;left:18px;top:1px;font-size:10px;color:var(--amber);letter-spacing:.08em;z-index:15;pointer-events:none}
 </style>
 </head>
@@ -233,6 +286,8 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
       <h1>Alpha HUD</h1>
       <div class="tag">Power, laps and the road ahead, on a screen you can read at 45 km/h.</div>
       <div class="recs"><div><span>Morning record</span><b id="g-recam">70:44</b></div><div><span>Evening record</span><b id="g-recpm">68:38</b></div></div>
+      <div class="wxline"><span id="g-wx">No weather yet</span><small id="g-wxs"></small></div>
+      <button class="chainline" id="g-chain"><span class="cl-t"><b id="g-chn">Chain A</b><span id="g-chs">0 km since wax</span></span><span class="meter"><i id="g-chm"></i></span></button>
     </div>
     <div class="route"><i id="g-gps"></i><span id="g-route">Waiting for GPS…</span></div>
   </div>
@@ -254,6 +309,7 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
 <section class="screen off" id="scr-main">
   <header class="strip">
     <div class="l"><b id="m-clock">--:--</b><span id="m-ride">Ready</span><span id="m-mode"></span></div>
+    <div class="mid"><span class="wchip" id="m-wind" hidden><svg viewBox="-10 -10 20 20" aria-hidden="true"><path id="m-warr" d="M0 -8 L5.5 1.5 L1.8 0.6 L1.8 8 L-1.8 8 L-1.8 0.6 L-5.5 1.5 Z"/></svg><span id="m-windt"></span><b id="m-windw"></b></span><span class="pill neutral" id="m-bike" hidden></span></div>
     <div class="r"><span id="m-rec-lbl"></span><span class="pill good" id="m-rec" hidden></span></div>
   </header>
   <div class="g-main">
@@ -290,6 +346,7 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
         <div style="display:flex;flex-direction:column"><span class="d" id="chip-d">250 m</span><span class="t" id="chip-t">Long left bend</span></div>
       </div>
       <svg id="compass" viewBox="-15 -15 30 30" aria-hidden="true"><circle r="14" fill="#0e1214" stroke="#1a2226" stroke-width="1.5"/><g id="compass-n"><path d="M-4 3 L0 -9 L4 3 Z" fill="#ef4444"/><path d="M-4 3 L0 9 L4 3 Z" fill="#3a454c"/></g></svg>
+      <div id="windb" hidden><svg viewBox="-15 -15 30 30" aria-hidden="true"><circle r="14" fill="#0e1214" stroke="#1a2226" stroke-width="1.5"/><g id="windb-a"><path d="M0 -9 L5.5 1 L1.8 0 L1.8 9 L-1.8 9 L-1.8 0 L-5.5 1 Z" fill="#cbd5e1"/></g></svg><span id="windb-t"></span></div>
       <div id="scale"><i id="scale-bar" style="width:48px"></i><span id="scale-t">200 m</span></div>
       <div class="ovl" id="m-lapend"></div>
     </div>
@@ -341,6 +398,8 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
 <div class="sheet" id="menu" hidden>
   <nav>
     <button data-p="screens" class="on">Screens</button>
+    <button data-p="bike">Bike check</button>
+    <button data-p="chain">Chain</button>
     <button data-p="sensors">Sensors</button>
     <button data-p="targets">Targets</button>
     <button data-p="workout">Intervals</button>
@@ -368,7 +427,14 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
     </div>
     <button class="btn small" id="s-done">Done</button>
   </div>
+  <div class="sumR">
   <div class="card laps"><table><thead><tr><th>Lap</th><th>Time</th><th>vs best</th><th>Avg W</th><th>Avg km/h</th></tr></thead><tbody id="s-laps"></tbody></table></div>
+  <div class="card sbike">
+    <div class="sb-l"><span class="lbl">Bike vs best</span><span><span class="num" id="s-bike">–</span><span class="unit"> W</span></span></div>
+    <div class="sb-m"><b id="s-bikev">–</b><span id="s-bikes"></span></div>
+    <div class="sb-r"><span class="lbl">Wind</span><b id="s-wind">–</b><span id="s-windv"></span></div>
+  </div>
+  </div>
 </section>
 
 <div id="toast"><i></i><span id="toast-t"></span></div>
