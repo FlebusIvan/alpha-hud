@@ -86,18 +86,40 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
 /* ---------- map ---------- */
 #scr-map{padding:12px 14px;display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:12px}
 .mapcol{display:flex;flex-direction:column;gap:8px;min-height:0}
+.mapcol .ahead{display:none}   /* next-km strip dropped in 1.7: bends are shown as arrows on the map */
 #mapbox{position:relative;flex:1;border-radius:18px;overflow:hidden;border:1px solid var(--line);background:#0a1015}
 #ml,#mapcv{position:absolute!important;inset:0;width:100%;height:100%}
 #ml .maplibregl-ctrl-attrib{background:rgba(7,9,10,.7)!important;font-size:9px}
 #ml .maplibregl-ctrl-attrib a{color:#6b777f!important}
 #ml .maplibregl-ctrl-attrib-button{filter:invert(.7);transform:scale(.8)}
-#alpha{position:absolute;left:50%;top:70%;width:72px;height:92px;margin:-46px 0 0 -36px;pointer-events:none;filter:drop-shadow(0 4px 6px rgba(0,0,0,.6))}
+#alpha{position:absolute;left:50%;top:70%;width:52px;height:66px;margin:-33px 0 0 -26px;pointer-events:none;filter:drop-shadow(0 4px 6px rgba(0,0,0,.6))}
 .chip{position:absolute;left:12px;top:12px;display:flex;align-items:center;gap:10px;background:rgba(14,18,20,.93);border:1px solid #3b2a0b;border-radius:14px;padding:8px 14px 8px 10px;transition:opacity .3s,border-color .3s}
 .chip .d{font-family:var(--num);font-stretch:75%;font-weight:700;font-size:26px;color:var(--amber);font-variant-numeric:tabular-nums;line-height:1.05}
 .chip .t{font-size:13px;color:var(--ink)}
 .chip svg path{stroke:var(--amber)}
 .chip.warn{border-color:#5b1a26}.chip.warn .d{color:var(--rose)}.chip.warn svg path{stroke:var(--rose)}
 .chip.mild{border-color:#1a2a33}.chip.mild .d{color:var(--cyan)}.chip.mild svg path{stroke:var(--cyan)}
+.chip.stop{top:auto;bottom:34px;border-color:#3b2a0b;color:var(--amber)}
+.chip.stop .d{color:var(--amber)}
+.chip.stop.lock{color:var(--cyan);border-color:#1a2a33}.chip.stop.lock .d{color:var(--cyan)}
+.chip.stop.warn{color:var(--rose);border-color:#5b1a26}.chip.stop.warn .d{color:var(--rose)}
+.chip.stop.coast{color:var(--green);border-color:#1f5134}.chip.stop.coast .d{color:var(--green)}
+/* live 5-s power bar: fill = 5-s power, white tick = 30-s average; zones below / in / just above / well above the band */
+.pbar{display:flex;align-items:center;gap:10px}
+.pbar .trk{position:relative;flex:1;height:18px;border-radius:9px;background:var(--line);overflow:visible;min-width:0}
+.pbar .z{position:absolute;top:0;bottom:0}
+.pbar .z.lo{background:#0f2036}.pbar .z.on{background:var(--green-zone)}.pbar .z.hi{background:#3b2a0b}.pbar .z.xx{background:#35131b;border-radius:0 9px 9px 0}
+.pbar .fill{position:absolute;left:0;top:4px;bottom:4px;border-radius:5px;background:var(--blue);transition:width .35s ease,background-color .35s}
+.pbar .fill.on{background:var(--green)}.pbar .fill.hi{background:var(--amber)}.pbar .fill.xx{background:var(--rose)}
+.pbar .tk{position:absolute;top:-4px;width:4px;height:26px;border-radius:2px;background:var(--ink);transform:translateX(-2px);transition:left .5s ease;box-shadow:0 0 0 2px var(--card)}
+.pbar .p5{display:flex;flex-direction:column;align-items:flex-end;line-height:1;min-width:38px}
+.pbar .p5 small{font-size:10px;color:var(--dim)}
+.pbar .p5 b{font-family:var(--num);font-weight:700;font-size:24px;font-variant-numeric:tabular-nums}
+.pbar .p5 b.on{color:var(--green)}.pbar .p5 b.hi{color:var(--amber)}.pbar .p5 b.xx{color:var(--rose)}.pbar .p5 b.lo{color:var(--blue)}
+.cklist{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.ck{display:flex;align-items:center;gap:10px;padding:8px 10px;min-width:0}.ck .fl{min-width:0}.ck i{width:12px;height:12px;border-radius:50%;flex:none;background:var(--green)}
+.ck.warn i{background:var(--amber)}.ck.bad i{background:var(--rose)}.ck .fl b{display:block;font-size:14px;color:var(--ink)}.ck .fl{font-size:12px;color:var(--dim);line-height:1.3}
+.ck .btn{flex:none;height:34px;padding:0 10px;font-size:13px}
 .ovl{position:absolute;right:12px;bottom:10px;font-size:13px;color:var(--dim);background:rgba(14,18,20,.88);padding:4px 10px;border-radius:10px;white-space:nowrap}
 #compass{position:absolute;right:10px;top:10px;width:30px;height:30px}
 #scale{position:absolute;left:12px;bottom:12px;font-size:10px;color:var(--dim);display:flex;align-items:center;gap:6px}
@@ -106,22 +128,26 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
 .ahead span{font-size:12px;color:var(--dim);white-space:nowrap}
 #aheadcv{flex:1;height:28px;min-width:0}
 .rcol{display:grid;grid-template-rows:minmax(0,1fr) auto auto;gap:10px;min-height:0}
-#scr-map .pcard{padding:10px 18px 12px}
+#scr-map .pcard{padding:8px 16px 10px}
+#scr-map .pbar .trk{height:16px}
+#scr-map .pbar .tk{height:24px}
 #scr-map .pcard .hd{font-size:14px}
 #scr-map .pcard .big{gap:8px;margin-top:0}
-#scr-map .pcard .big .num{font-size:106px;line-height:.85}
-#scr-map .pcard .big .unit{font-size:30px}
+#scr-map .pcard .big .num{font-size:86px;line-height:.85}
+#scr-map .pcard .big .unit{font-size:26px}
 #scr-map .zbar{height:10px}
 .lapmini{padding:7px 14px 8px;display:flex;flex-direction:column;gap:1px;border-radius:14px}
 .lapmini .row{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px;color:var(--dim)}
 .lapmini .row b{color:var(--ink);font-weight:600}
 .lapmini .row .pill{font-size:13px;padding:1px 8px}
 .lapmini .vals{display:flex;justify-content:space-between;align-items:baseline}
-.lapmini .vals .num{font-size:44px;line-height:1}
+.lapmini .vals .num{font-size:50px;line-height:1}
+.lapmini .vals #p-lapw{font-size:60px}
 .lapmini .vals small{font-size:12px;color:var(--dim);margin-left:6px}
 .mini3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
-.mini3 .card{border-radius:14px;padding:6px 10px 7px;display:flex;flex-direction:column;gap:2px}
-.mini3 .num{font-size:38px;line-height:1}
+.mini3 .card{border-radius:14px;padding:5px 12px 6px;display:flex;flex-direction:column;gap:2px}
+.mini3 .num{font-size:50px;line-height:.95;letter-spacing:-.01em}
+.mini3 .lbl{font-size:13px}
 
 /* ---------- intervals ---------- */
 .blocks{display:flex;gap:6px;align-items:center}
@@ -209,8 +235,12 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
 .stats .num{font-size:28px;line-height:1}
 .stats small{display:block;font-size:11px;color:var(--dim);line-height:1.25;margin-top:2px}
 .stats span{display:block;font-size:12px;color:var(--dim)}
-.laps{padding:10px 14px;display:flex;flex-direction:column;min-height:0;flex:1}
+.laps{padding:10px 14px;display:block;min-height:0;flex:1;overflow-y:auto;touch-action:pan-y;overscroll-behavior:contain}
+.laps th{position:sticky;top:0;background:var(--card);z-index:1}
+.laps.dense td{padding:4px 6px;font-size:13px}.laps.dense td .num{font-size:18px}
+.laps tr.easy td{color:var(--dim)}.laps tr.easy td .num{color:var(--dim)}
 .sumR{display:flex;flex-direction:column;gap:10px;min-height:0}
+#m-bike,.sbike{display:none!important}   /* 1.11: no live drag verdicts; analysis is done afterwards with the full method */
 .sbike{padding:10px 16px;display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:16px;align-items:center}
 .sbike .sb-l{display:flex;flex-direction:column}
 .sbike .sb-l .num{font-size:44px;line-height:1}
@@ -330,7 +360,7 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
       <div class="card pcard">
         <div class="hd"><span>Power · 30 s</span><span class="band" id="m-band"></span></div>
         <div class="big"><span class="num" id="m-pw">–</span><span class="unit">W</span></div>
-        <div class="zbar"><div class="zone"></div><div class="tk" id="m-tk"></div></div>
+        <div class="pbar"><div class="trk" id="m-trk"><i class="z lo"></i><i class="z on"></i><i class="z hi"></i><i class="z xx"></i><b class="fill" id="m-fill"></b><div class="tk" id="m-tk"></div></div><span class="p5"><small>5 s</small><b id="m-p5">–</b></span></div>
       </div>
       <div class="card lapcard">
         <div class="c1"><span class="lbl" id="m-lapno">Lap 1</span><span class="nm" id="m-lapnm">–</span><span class="lbl" id="m-lapleft"></span></div>
@@ -358,6 +388,10 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
         <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" id="chip-ic"><path d="M20 26 V16 C20 10 16 7 10 7 H6" fill="none" stroke-width="3" stroke-linecap="round"/><path d="M10 2 L5 7 L10 12" fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>
         <div style="display:flex;flex-direction:column"><span class="d" id="chip-d">250 m</span><span class="t" id="chip-t">Long left bend</span></div>
       </div>
+      <div class="chip stop" id="stopchip" hidden>
+        <svg width="22" height="30" viewBox="0 0 22 30" aria-hidden="true"><rect x="3" y="1" width="16" height="28" rx="5" fill="#0e1214" stroke="currentColor" stroke-width="2"/><circle cx="11" cy="8" r="3.2" fill="currentColor"/><circle cx="11" cy="15" r="3.2" fill="currentColor" opacity=".35"/><circle cx="11" cy="22" r="3.2" fill="currentColor" opacity=".35"/></svg>
+        <div style="display:flex;flex-direction:column"><span class="d" id="stop-d">300 m</span><span class="t" id="stop-t">Traffic light</span></div>
+      </div>
       <svg id="compass" viewBox="-15 -15 30 30" aria-hidden="true"><circle r="14" fill="#0e1214" stroke="#1a2226" stroke-width="1.5"/><g id="compass-n"><path d="M-4 3 L0 -9 L4 3 Z" fill="#ef4444"/><path d="M-4 3 L0 9 L4 3 Z" fill="#3a454c"/></g></svg>
       <div id="windb" hidden><svg viewBox="-15 -15 30 30" aria-hidden="true"><circle r="14" fill="#0e1214" stroke="#1a2226" stroke-width="1.5"/><g id="windb-a"><path d="M0 -9 L5.5 1 L1.8 0 L1.8 9 L-1.8 9 L-1.8 0 L-5.5 1 Z" fill="#cbd5e1"/></g></svg><span id="windb-t"></span></div>
       <div id="scale"><i id="scale-bar" style="width:48px"></i><span id="scale-t">200 m</span></div>
@@ -374,7 +408,7 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
     <div class="card pcard">
       <div class="hd"><span>Power · 30 s</span><span class="band" id="p-band"></span></div>
       <div class="big"><span class="num" id="p-pw">–</span><span class="unit">W</span></div>
-      <div class="zbar"><div class="zone"></div><div class="tk" id="p-tk"></div></div>
+      <div class="pbar"><div class="trk" id="p-trk"><i class="z lo"></i><i class="z on"></i><i class="z hi"></i><i class="z xx"></i><b class="fill" id="p-fill"></b><div class="tk" id="p-tk"></div></div><span class="p5"><small>5 s</small><b id="p-p5">–</b></span></div>
     </div>
     <div class="card lapmini">
       <div class="row"><span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis"><b id="p-lapno">Lap 1</b> · <span id="p-lapnm">–</span></span><span class="pill good" id="p-lapd" hidden></span></div>
@@ -415,14 +449,15 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
 <!-- ============ MENU ============ -->
 <div class="sheet" id="menu" hidden>
   <nav>
+    <button data-p="check">Check</button>
     <button data-p="screens" class="on">Screens</button>
-    <button data-p="bike">Bike check</button>
     <button data-p="chain">Chain</button>
     <button data-p="sensors">Sensors</button>
     <button data-p="targets">Targets</button>
     <button data-p="workout">Intervals</button>
     <button data-p="map">Offline map</button>
     <button data-p="notes">Notes</button>
+    <button data-p="rides">Rides</button>
     <span class="sp"></span>
     <button data-p="ride">Ride</button>
     <button id="menu-close" style="color:var(--cyan)">Close</button>
@@ -444,7 +479,7 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
       <div><span>Avg power</span><b class="num" id="s-w">198</b> <span style="display:inline">W</span></div>
       <div><span>Avg heart rate</span><b class="num" id="s-hr">131</b> <span style="display:inline">bpm</span></div>
     </div>
-    <div style="display:flex;gap:8px"><button class="btn small" id="s-notes" hidden>Send notes to Claude</button><button class="btn small" id="s-done">Done</button></div>
+    <div style="display:flex;gap:8px"><button class="btn small" id="s-notes" hidden>Send notes to Claude</button><button class="btn small" id="s-data" hidden>Share ride file</button><button class="btn small" id="s-done">Done</button></div>
   </div>
   <div class="sumR">
   <div class="card laps"><table><thead><tr><th>Lap</th><th>Time</th><th>vs best</th><th>Avg W</th><th>Avg km/h</th></tr></thead><tbody id="s-laps"></tbody></table></div>
