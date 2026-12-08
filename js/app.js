@@ -3,7 +3,7 @@ import { Sensor } from './ble.js';
 import { MapView, corridorTiles, TILEJSON } from './map.js';
 import { BikeCheck, fetchWeather, headComp, windWatts, compass, BIKE, CRR, G, KSH } from './physics.js';
 
-const VERSION = '1.12.0';
+const VERSION = '1.12.1';
 const $ = id => document.getElementById(id);
 const stage = $('stage');
 const qs = new URLSearchParams(location.search);
