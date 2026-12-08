@@ -212,8 +212,8 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
 
 /* ---------- menu / summary ---------- */
 .sheet{position:absolute;inset:0;background:var(--bg);display:grid;grid-template-columns:200px minmax(0,1fr);gap:0;z-index:20;transition:opacity .2s}
-.sheet nav{padding:16px 10px 16px 16px;display:flex;flex-direction:column;gap:4px;border-right:1px solid var(--line)}
-.sheet nav button{appearance:none;border:0;background:none;color:var(--dim);font:500 15px var(--txt);text-align:left;padding:9px 12px;border-radius:10px;cursor:pointer}
+.sheet nav{padding:10px 8px 10px 12px;display:flex;flex-direction:column;gap:1px;border-right:1px solid var(--line);overflow-y:auto;touch-action:pan-y;overscroll-behavior:contain;min-height:0}
+.sheet nav button{appearance:none;border:0;background:none;color:var(--dim);font:500 14px var(--txt);text-align:left;padding:6px 12px;flex:none;border-radius:10px;cursor:pointer}
 .sheet nav button.on{background:var(--card);color:var(--ink)}
 .sheet nav .sp{flex:1}
 .pane{padding:16px 20px;overflow-y:auto;touch-action:pan-y;display:flex;flex-direction:column;gap:12px}
@@ -449,6 +449,7 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
 <!-- ============ MENU ============ -->
 <div class="sheet" id="menu" hidden>
   <nav>
+    <button id="menu-close" style="color:var(--cyan)">✕ Close</button>
     <button data-p="check">Check</button>
     <button data-p="screens" class="on">Screens</button>
     <button data-p="chain">Chain</button>
@@ -458,9 +459,7 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
     <button data-p="map">Offline map</button>
     <button data-p="notes">Notes</button>
     <button data-p="rides">Rides</button>
-    <span class="sp"></span>
     <button data-p="ride">Ride</button>
-    <button id="menu-close" style="color:var(--cyan)">Close</button>
   </nav>
   <div class="pane" id="pane"></div>
 </div>
