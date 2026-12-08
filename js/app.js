@@ -1,20 +1,21 @@
 import { Route, hav } from './route.js';
 import { Sensor } from './ble.js';
 import { MapView, corridorTiles, TILEJSON } from './map.js';
-import { BikeCheck, fetchWeather, headComp, windWatts, compass, BIKE } from './physics.js';
+import { BikeCheck, fetchWeather, headComp, windWatts, compass, BIKE, CRR, G, KSH } from './physics.js';
 
-const VERSION = '1.3.0';
+const VERSION = '1.12.0';
 const $ = id => document.getElementById(id);
 const stage = $('stage');
 const qs = new URLSearchParams(location.search);
 
 /* ---------------- settings ---------------- */
-const DEF = { bandLo: 195, bandHi: 205, cadLo: 78, cadHi: 82, autolapKm: 5, aLat: 2.0, circ: 0, weight: 101.9, chainKm: 500,
+const DEF = { bandLo: 195, bandHi: 205, cadLo: 85, cadHi: 92, autolapKm: 5, aLat: 2.0, circ: 0, weight: 101.9, chainKm: 500,
   wk: { name: 'VO2 max', reps: 5, work: 180, rest: 180, lo: 315, hi: 330, restW: 150 }, demoSpeed: 10 };
 function loadJSON(k, d) { try { const v = JSON.parse(localStorage.getItem(k)); return v == null ? d : v; } catch (e) { return d; } }
 function saveJSON(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
 const S = Object.assign({}, DEF, loadJSON('hud.settings', {})); S.wk = Object.assign({}, DEF.wk, S.wk || {});
 const saveS = () => saveJSON('hud.settings', S);
+if (S.cadLo === 78 && S.cadHi === 82) { S.cadLo = 85; S.cadHi = 92; saveS(); }   // 1.12: new cadence default
 
 /* ---------------- chain log ---------------- */
 // distances in metres; m = total on the bike, mw = since the last wax
@@ -51,7 +52,21 @@ function fit() {
   stage.style.transform = `scale(${scale})`;
   if (mapv) mapv.resize(scale);
 }
-addEventListener('resize', () => setTimeout(fit, 50));
+// Android can leave the status-bar strip empty after a notification: re-fit several times after any size change,
+// keep a light watchdog, and on the next tap during a ride ask for fullscreen again so the strip is given back
+const refit = () => { fit(); setTimeout(fit, 120); setTimeout(fit, 500); setTimeout(fit, 1500); };
+addEventListener('resize', refit);
+addEventListener('orientationchange', refit);
+document.addEventListener('fullscreenchange', refit);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refit(); });
+if (window.visualViewport) visualViewport.addEventListener('resize', refit);
+let fitWH = '';
+setInterval(() => { const k = innerWidth + 'x' + innerHeight; if (k !== fitWH) { fitWH = k; fit(); } }, 1000);
+const lostSpace = () => Math.abs(Math.max(screen.width, screen.height) - Math.max(innerWidth, innerHeight)) > 8 || Math.abs(Math.min(screen.width, screen.height) - Math.min(innerWidth, innerHeight)) > 8;
+document.addEventListener('pointerdown', () => {
+  if (typeof ride !== 'undefined' && ride && !ride.done && lostSpace() && document.documentElement.requestFullscreen)
+    document.documentElement.requestFullscreen({ navigationUI: 'hide' }).then(refit).catch(() => {});
+}, { capture: true });
 
 /* ---------------- time base (live or demo) ---------------- */
 let demo = null;                               // {data, i, speed, timer}
@@ -161,12 +176,29 @@ function setRoute(r, p, t) {
   match.s = p.s; match.i = p.i; match.sT = t; match.off = 0;
 }
 
+
+/* ---------------- known stops on the commute: where you stopped or slowed on 7 of 7 recent rides each way ---------------- */
+const STOPS = {
+  AM: [[10530, 'Crossing', 'x'], [28970, 'Lock gate · ease off', 'lock'], [30230, 'Traffic light', 'light'], [30500, 'Traffic light', 'light'], [31630, 'Traffic light', 'light'], [32090, 'Traffic light', 'light'], [37880, 'Traffic light', 'light']],
+  PM: [[880, 'Traffic light', 'light'], [6690, 'Traffic light', 'light'], [7110, 'Traffic light', 'light'], [8280, 'Traffic light', 'light'], [8520, 'Traffic light', 'light'], [9810, 'Lock gate · ease off', 'lock'], [28270, 'Crossing', 'x']],
+};
+function nextStop(r, s, within) { const L = r && r.stops || []; for (const p of L) if (p.s >= s - 5 && p.s - s <= within) return p; return null; }
+
+/* ---------------- coast to a stop: where to stop pedalling and roll up to the light ---------------- */
+if (S.coastV == null) S.coastV = 15;                // km/h you want to arrive at, then brake lightly
+const CDA_COAST = 0.083, COAST_FUDGE = 1.2;         // best-bike CdA; real roll-outs on your rides slow ~20 % faster than the bare model
+function coastDist(v0, vEnd, headwind) {
+  const M = S.weight + BIKE, k = 0.5 * 1.25 * CDA_COAST / M; let v = v0, x = 0;
+  for (let i = 0; i < 4000 && v > vEnd; i++) { const va = v + headwind; const a = COAST_FUDGE * (CRR * G + k * va * Math.abs(va)); v -= a * 0.25; x += Math.max(v, 0) * 0.25; }
+  return x;
+}
 /* ---------------- ride ---------------- */
 function newRide() {
   ride = { started: false, t0: null, sStart: null, dist: 0, laps: [], secs: [], pwSum: 0, pwN: 0, hrSum: 0, hrN: 0, still: 0, done: false, bike: null, windSum: 0, windN: 0 };
 }
 function startRide(t) {
   ride.started = true; ride.t0 = t; ride.sStart = match.s;
+  if (!demo) recStart(t);
   openLap(t, match.s);
 }
 function openLap(t, s) {
@@ -175,7 +207,7 @@ function openLap(t, s) {
   if (r && s != null) {
     const k = r.sectionAt(s), sec = r.sections[k];
     const into = Math.max(0, s - sec.s0);
-    lap = { k, name: sec.name, s0: sec.s0, s1: sec.s1, tStart: t, sStart: s, partial: into > 400, off: into > 0 ? r.bestLapAt(k, into) : 0, best: sec.best };
+    lap = { k, name: sec.name, kind: sec.kind, s0: sec.s0, s1: sec.s1, tStart: t, sStart: s, partial: into > 400, off: into > 0 ? r.bestLapAt(k, into) : 0, best: sec.best };
   } else lap = { k: null, name: 'Free ride', tStart: t, distStart: ride.dist, partial: true };
   lap.pw = 0; lap.n = 0; lap.hr = 0; lap.hn = 0; lap.no = ride.laps.length + 1; lap.distStart = ride.dist;
   ride.laps.push(lap); return lap;
@@ -190,7 +222,8 @@ function closeLap(t, sEnd) {
     lap.delta = lap.time + (lap.off || 0) - r.sections[lap.k].best;
     if (lap.delta < 0) { if (!demo) saveBestLap(r, lap); lap.newBest = true; }
   }
-  if (!lap.final) toast(`${lap.name} ${fmtT(lap.time)}${lap.delta != null ? ' · ' + fmtD(lap.delta) : ''}${lap.avgW != null ? ' · ' + lap.avgW + ' W' : ''}${lap.newBest ? ' · best lap!' : ''}`, lap.newBest || (lap.delta != null && lap.delta < 0) ? 'ok' : '');
+  const cmp = screen !== 'scr-map';   // the map screen keeps best-lap comparisons out of sight
+  if (!lap.final) toast(`${lap.name} ${fmtT(lap.time)}${cmp && lap.delta != null ? ' · ' + fmtD(lap.delta) : ''}${lap.avgW != null ? ' · ' + lap.avgW + ' W' : ''}${cmp && lap.newBest ? ' · best lap!' : ''}`, cmp && (lap.newBest || (lap.delta != null && lap.delta < 0)) ? 'ok' : '');
 }
 let lastManual = -1e12;
 function manualLap() {
@@ -212,6 +245,7 @@ function finishRide(auto) {
     if (ride.recDelta < 0) { if (!demo) saveRecord(r); ride.newRecord = true; }
   }
   chainCredit(true);
+  if (REC.id) recFinish();
   showSummary();
   const c = chainNow();
   if (!demo && chainState(c) !== 'good') setTimeout(() => toast(`${c.name}: ${Math.round(c.mw / 1000)} km since wax · ${chainWord(c).toLowerCase()}`, chainState(c) === 'bad' ? 'err' : ''), 1500);
@@ -232,7 +266,7 @@ function saveBestLap(r, lap) {
   const prof = profileFrom(lap.s0, lap.s1, lap.tStart); prof[prof.length - 1] = Math.round(lap.time * 10) / 10;
   const sec = r.sections[lap.k]; sec.best = lap.time; sec.profile = prof;
   const all = loadJSON('hud.bests', {}); all[r.dir] = all[r.dir] || { sections: {} };
-  all[r.dir].sections[lap.k] = { best: lap.time, profile: prof }; saveJSON('hud.bests', all);
+  all[r.dir].sections[sec.s0 + '-' + sec.s1] = { best: lap.time, profile: prof }; saveJSON('hud.bests', all);
 }
 function saveRecord(r) {
   const prof = profileFrom(0, r.total, ride.t0); prof[prof.length - 1] = Math.round(ride.total);
@@ -242,7 +276,7 @@ function saveRecord(r) {
 function applySavedBests() {
   const all = loadJSON('hud.bests', {});
   for (const dir in all) { const r = routes[dir]; if (!r) continue;
-    for (const k in (all[dir].sections || {})) { const v = all[dir].sections[k]; if (r.sections[k] && v.best < r.sections[k].best) Object.assign(r.sections[k], v); }
+    for (const sec of r.sections) { const v = (all[dir].sections || {})[sec.s0 + '-' + sec.s1]; if (v && v.best < sec.best) Object.assign(sec, v); }
     if (all[dir].record && all[dir].record.time < r.record.time) r.record = all[dir].record; }
 }
 
@@ -268,6 +302,7 @@ function second() {
   if (!ride.started || ride.done) return;
   chainCredit(false);
   const s = match.route ? match.s : null;
+  if (!demo && REC.id) recRow(t, s, p1);
   ride.secs.push({ t, s });
   if (ride.secs.length > 8000) ride.secs.shift();
   if (p1 != null) { ride.pwSum += p1; ride.pwN++; }
@@ -287,7 +322,7 @@ function second() {
       if (prev && prev.s != null && s > prev.s) tc = prev.t + (t - prev.t) * Math.max(0, Math.min(1, (lap.s1 - prev.s) / (s - prev.s)));
       const k = lap.k + 1; closeLap(tc, lap.s1);
       const sec = match.route.sections[k];
-      lap = { k, name: sec.name, s0: sec.s0, s1: sec.s1, tStart: tc, sStart: sec.s0, partial: false, best: sec.best, pw: 0, n: 0, hr: 0, hn: 0, no: ride.laps.length + 1, distStart: ride.dist };
+      lap = { k, name: sec.name, kind: sec.kind, s0: sec.s0, s1: sec.s1, tStart: tc, sStart: sec.s0, partial: false, best: sec.best, pw: 0, n: 0, hr: 0, hn: 0, no: ride.laps.length + 1, distStart: ride.dist };
       ride.laps.push(lap);
     }
     // arrival
@@ -427,6 +462,27 @@ let trackDone = null, trackCur = null;
 /* ---------------- render ---------------- */
 let lastRender = 0;
 function avg(n) { if (!buf.length) return null; const a = buf.slice(-n); return Math.round(a.reduce((x, y) => x + y, 0) / a.length); }
+if (S.hrGreen == null) S.hrGreen = 150; if (S.hrRed == null) S.hrRed = 157; if (S.overW == null) S.overW = 25;
+// 5-s bar: scale from 80 W under the band to 80 W over it
+function barUI(pre, p5, p30) {
+  // piecewise scale so the band always sits in the middle fifth: 80 W under -> 0-40 %, band -> 40-60 %, amber zone -> 60-78 %, up to 80 W over -> 78-100 %
+  const lo = S.bandLo, hi = S.bandHi, min = lo - 80, max = hi + 80, ho = hi + S.overW;
+  const X = w => { const k = [[min, 0], [lo, 40], [hi, 60], [ho, 78], [max, 100]]; if (w <= min) return 0; if (w >= max) return 100;
+    for (let i = 1; i < k.length; i++) if (w <= k[i][0]) { const [a, xa] = k[i - 1], [b, xb] = k[i]; return xa + (w - a) / Math.max(1, b - a) * (xb - xa); } return 100; };
+  const z = $(pre + '-trk').children;
+  const seg = (el, a, b) => { el.style.left = X(a) + '%'; el.style.width = (X(b) - X(a)) + '%'; };
+  seg(z[0], min, lo); seg(z[1], lo, hi); seg(z[2], hi, ho); seg(z[3], ho, max);
+  const k = p5 == null ? '' : p5 < lo ? 'lo' : p5 <= hi ? 'on' : p5 <= hi + S.overW ? 'hi' : 'xx';
+  const f = $(pre + '-fill'); f.style.width = (p5 == null ? 0 : X(p5)) + '%'; f.className = 'fill ' + k;
+  $(pre + '-tk').style.left = (p30 == null ? 50 : X(p30)) + '%';
+  const b = $(pre + '-p5'); set(b, p5 == null ? '–' : p5); b.className = k;
+}
+// heart rate as a guardrail on easy riding: green below hrGreen, amber up to hrRed, red above; neutral during a set
+function hrColor(id, hr) {
+  const el = $(id); if (!el) return;
+  const set_ = iv.state === 'work' || iv.state === 'rest' || iv.state === 'lead';
+  el.style.color = hr == null || set_ ? 'var(--hr)' : hr < S.hrGreen ? 'var(--green)' : hr <= S.hrRed ? 'var(--amber)' : 'var(--rose)';
+}
 function bandUI(id, tk, p, lo, hi) {
   const el = $(id); const st = pstate(p, lo, hi);
   el.classList.remove('s-low', 's-on', 's-high', 's-off'); el.classList.add(st);
@@ -462,13 +518,13 @@ function render(force) {
     set('m-clock', clock()); set('m-ride', rideTime == null ? 'Ready · starts when you roll' : 'Ride ' + fmtT(rideTime));
     set('m-mode', iv.state === 'work' || iv.state === 'rest' ? `Intervals ${iv.rep}/${S.wk.reps}` : '');
     if (r && recD != null) { set('m-rec-lbl', 'vs record ' + fmtT(r.record.time)); pill('m-rec', recD, true); } else { set('m-rec-lbl', r ? (r.dir === 'AM' ? 'Morning' : 'Evening') + ' · record ' + fmtT(r.record.time) : ''); $('m-rec').hidden = true; }
-    set('m-pw', p30 == null ? '–' : p30); const st = bandUI('m-pw', 'm-tk', p30, S.bandLo, S.bandHi);
+    set('m-pw', p30 == null ? '–' : p30); const st = bandUI('m-pw', null, p30, S.bandLo, S.bandHi); barUI('m', avg(5), p30);
     const bandEl = $('m-band'); set(bandEl, (p30 == null ? 'Target' : st === 's-on' ? 'On target' : st === 's-low' ? 'Below' : 'Above') + ' · ' + S.bandLo + '–' + S.bandHi);
     bandEl.className = 'band ' + (p30 == null ? '' : st);
     if (L) {
       const lp = L.lap; set('m-lapno', lp.k != null ? `Lap ${lp.k + 1} of ${r.sections.length}` : 'Lap ' + lp.no);
       set('m-lapnm', lp.name); set('m-lapleft', L.left != null ? km(L.left) + ' km to go' : km(ride.dist - lp.distStart) + ' km');
-      set('m-lapt', fmtT(L.el)); pill('m-lapd', L.delta); set('m-lapw', L.avgW == null ? '–' : L.avgW); bandUI('m-lapw', null, L.avgW, S.bandLo, S.bandHi);
+      set('m-lapt', fmtT(L.el)); pill('m-lapd', L.delta); set('m-lapw', L.avgW == null ? '–' : L.avgW); bandUI('m-lapw', null, L.lap.kind === 'easy' ? null : L.avgW, S.bandLo, S.bandHi);
     } else {
       const k = r && s != null ? r.sectionAt(s) : null;
       set('m-lapno', k != null ? `Lap ${k + 1} of ${r.sections.length}` : 'Lap 1'); set('m-lapnm', k != null ? r.sections[k].name : (ride && ride.done ? 'Finished' : 'Waiting')); set('m-lapleft', k != null ? 'best ' + fmtT(r.sections[k].best) : '');
@@ -477,7 +533,7 @@ function render(force) {
     renderWindBike(t, v);
     set('m-v', vk); set('m-vsrc', live.vsrc === 'wheel' ? 'wheel sensor' : live.vsrc === 'demo' ? 'demo' : 'GPS');
     set('m-cad', cadTxt); $('m-cad').style.color = cad == null || cad === 0 || (cad >= S.cadLo && cad <= S.cadHi) ? '' : 'var(--amber)'; set('m-cadt', S.cadLo + '–' + S.cadHi);
-    set('m-hr', hrTxt);
+    set('m-hr', hrTxt); hrColor('m-hr', hr);
     if (r && s != null && trackDone) {
       trackDone.style.width = (s / r.total * 100) + '%';
       const k = r.sectionAt(s); trackCur.style.left = (r.sections[k].s0 / r.total * 100) + '%'; trackCur.style.width = ((r.sections[k].s1 - r.sections[k].s0) / r.total * 100) + '%';
@@ -486,12 +542,12 @@ function render(force) {
     } else { set('m-to', ride && ride.started ? 'Free ride · ' + km(ride.dist) + ' km' : (gpsSeen ? 'Off route' : 'Waiting for GPS')); $('m-track').style.opacity = r ? .5 : .25; set('m-from', r ? r.from : ''); }
   }
   if (screen === 'scr-map') {
-    set('p-pw', p30 == null ? '–' : p30); const st = bandUI('p-pw', 'p-tk', p30, S.bandLo, S.bandHi);
+    set('p-pw', p30 == null ? '–' : p30); const st = bandUI('p-pw', null, p30, S.bandLo, S.bandHi); barUI('p', avg(5), p30);
     const be = $('p-band'); set(be, S.bandLo + '–' + S.bandHi); be.className = 'band s-on';
-    if (L) { const lp = L.lap; set('p-lapno', 'Lap ' + (lp.k != null ? lp.k + 1 : lp.no)); set('p-lapnm', lp.name); set('p-lapt', fmtT(L.el)); set('p-lapw', L.avgW == null ? '–' : L.avgW); bandUI('p-lapw', null, L.avgW, S.bandLo, S.bandHi);
-      const d = $('p-lapd'); if (L.delta == null) d.hidden = true; else { pill('p-lapd', L.delta); set(d, (Math.abs(L.delta) < 1 ? '±0:00' : fmtD(L.delta)) + ' vs best'); } }
+    if (L) { const lp = L.lap; set('p-lapno', 'Lap ' + (lp.k != null ? lp.k + 1 : lp.no)); set('p-lapnm', lp.name); set('p-lapt', fmtT(L.el)); set('p-lapw', L.avgW == null ? '–' : L.avgW); bandUI('p-lapw', null, lp.kind === 'easy' ? null : L.avgW, S.bandLo, S.bandHi);
+      $('p-lapd').hidden = true; }   // map screen: no best-lap comparison, ride the power
     else { set('p-lapno', 'Lap 1'); set('p-lapnm', r && s != null ? r.sections[r.sectionAt(s)].name : 'Waiting'); set('p-lapt', '0:00'); set('p-lapw', '–'); $('p-lapd').hidden = true; }
-    set('p-v', vk); set('p-cad', cadTxt); set('p-hr', hrTxt);
+    set('p-v', vk); set('p-cad', cadTxt); set('p-hr', hrTxt); hrColor('p-hr', hr);
     // bend chip & lap end
     const chip = $('chip');
     if (r && s != null) {
@@ -503,9 +559,25 @@ function render(force) {
         $('chip-ic').style.transform = b.side === 'right' ? 'scaleX(-1)' : '';
         mapState.next = b; mapState.warn = warn;
       } else { chip.hidden = true; mapState.next = null; mapState.warn = false; }
+      const sp = nextStop(r, s, 1100), sc = $('stopchip');
+      let coastS = null;
+      if (sp) {
+        const vv = v || 0, hd = travelHead(), hw = W() && hd != null ? KSH * headComp(W(), hd) : 0;
+        if (vv * 3.6 > S.coastV + 4) coastS = sp.s - coastDist(vv, S.coastV / 3.6, hw);
+        if (mapState.coastFor !== sp && coastS != null && s >= coastS - 15) mapState.coastFor = sp;   // latch until this stop is passed
+      }
+      if (!sp || (mapState.coastFor && mapState.coastFor !== sp)) mapState.coastFor = null;
+      const d = sp ? sp.s - s : 1e9, coasting = sp && mapState.coastFor === sp;
+      if (sp && (d < 450 || coasting || (coastS != null && coastS - s < 300))) {
+        sc.hidden = false; sc.className = 'chip stop' + (coasting ? ' coast' : d < 150 ? ' warn' : '') + (sp.kind === 'light' ? '' : ' lock');
+        set('stop-d', coasting ? 'Coast now' : d <= 5 ? 'Now' : (Math.round(d / 10) * 10) + ' m');
+        set('stop-t', coasting ? `${sp.label} in ${Math.round(d / 10) * 10} m` : coastS != null && coastS > s ? `${sp.label} · coast in ${Math.max(0, Math.round((coastS - s) / 10) * 10)} m` : sp.label);
+        mapState.stop = sp;
+      } else { sc.hidden = true; mapState.stop = null; }
+      mapState.coast = coastS != null && coastS > s - 5 && !coasting ? coastS : null;
       const k = r.sectionAt(s), last = k === r.sections.length - 1;
       set('m-lapend', last ? `${r.to} in ${km(r.total - s)} km` : `Lap ends in ${km(r.sections[k].s1 - s)} km`); $('m-lapend').hidden = false;
-    } else { chip.hidden = true; mapState.next = null; $('m-lapend').hidden = !gpsSeen; set('m-lapend', gpsSeen ? 'Off route' : ''); }
+    } else { chip.hidden = true; $('stopchip').hidden = true; mapState.next = null; mapState.stop = null; $('m-lapend').hidden = !gpsSeen; set('m-lapend', gpsSeen ? 'Off route' : ''); }
   }
   if (screen === 'scr-int') {
     set('i-clock', clock());
@@ -554,7 +626,7 @@ function renderWindBike(t, v) {
     wc.hidden = false; wc.className = 'wchip ' + (kind === 'Headwind' ? 'head' : kind === 'Tailwind' ? 'tail' : '');
     $('m-warr').setAttribute('transform', `rotate(${(w.wd + 180 - hd).toFixed(0)})`);
     set('m-windt', kind === 'Calm' ? 'Calm' : kind === 'Crosswind' ? `Cross ${Math.round(cross * 3.6)} km/h` : `${kind === 'Headwind' ? 'Head' : 'Tail'} ${kmh} km/h`);
-    set('m-windw', Math.abs(ww) >= 1 && (v || 0) > 3 ? (ww > 0 ? '+' : '−') + Math.round(Math.abs(ww)) + ' W' : '');
+    set('m-windw', '');   // 1.11: no modelled wind watts on screen
   } else wc.hidden = true;
   const bp = $('m-bike'), bc = ride && ride.bike;
   if (!match.route || !ride || !ride.started) { bp.hidden = true; return; }
@@ -589,7 +661,7 @@ function loop(ts) {
   if (w && w.ws > 0.2) { wb.hidden = false; $('windb-a').setAttribute('transform', `rotate(${(w.wd + 180 - mapv.bear).toFixed(1)})`);
     const hd = travelHead(), hc = hd != null ? headComp(w, hd) : 0; set('windb-t', Math.round(w.ws * 3.6) + ' km/h'); wb.className = hc > 1 ? 'head' : hc < -1 ? 'tail' : ''; }
   else wb.hidden = true;
-  mapv.frame({ lat: mapState.lat, lon: mapState.lon, head: mapState.head, s: r && match.s != null ? mapState.s : null, v, lapEnd: sec ? sec.s1 : null, next: mapState.next, warn: mapState.warn }, dt * 2);
+  mapv.frame({ lat: mapState.lat, lon: mapState.lon, head: mapState.head, s: r && match.s != null ? mapState.s : null, v, lapEnd: sec ? sec.s1 : null, next: mapState.next, warn: mapState.warn, coast: mapState.coast }, dt * 2);
   if (!(loop.n = ((loop.n || 0) + 1) % 4)) mapv.drawAhead(r && match.s != null ? r : null, mapState.s, mapState.next, sec ? sec.s1 : null, mapState.warn);
 }
 
@@ -626,7 +698,8 @@ document.querySelectorAll('.stile').forEach(el => el.addEventListener('click', a
   const se = sensors[el.dataset.s]; if (!se.supported) { toast('Use Chrome on Android for Bluetooth', 'err'); return; }
   try { await se.pick(); } catch (e) { if (e && e.name !== 'NotFoundError') toast(se.spec.label + ': ' + (e.message || e), 'err'); }
 }));
-$('b-ride').addEventListener('click', () => { stopDemo(); newRide(); enterRide(); });
+$('b-ride').addEventListener('click', () => { openMenu(); pane('check'); });
+function goRide() { closeMenu(); stopDemo(); newRide(); enterRide(); }
 $('b-demo').addEventListener('click', () => startDemo(S.demoSpeed));
 $('g-chain').addEventListener('click', () => { menuPane = 'chain'; openMenu(); });
 document.addEventListener('visibilitychange', () => { if (document.hidden) chainCredit(true); });
@@ -646,6 +719,7 @@ function bindSteppers(fmts = {}) {
     const o = b.dataset.o === 's' ? S : S.wk, k = b.dataset.k; o[k] = Math.max(+b.dataset.min, Math.min(+b.dataset.max, Math.round((o[k] + +b.dataset.d) * 100) / 100));
     if (k === 'bandLo' && S.bandHi < S.bandLo) S.bandHi = S.bandLo; if (k === 'bandHi' && S.bandLo > S.bandHi) S.bandLo = S.bandHi;
     if (k === 'lo' && S.wk.hi < S.wk.lo) S.wk.hi = S.wk.lo; if (k === 'hi' && S.wk.lo > S.wk.hi) S.wk.lo = S.wk.hi;
+    if (k === 'pFront' || k === 'pRear') S.pAt = Date.now();
     saveS(); pane(menuPane); render(true);
   }));
 }
@@ -666,9 +740,15 @@ function pane(p) {
   if (p === 'bike') paneBike();
   if (p === 'chain') paneChain();
   if (p === 'notes') paneNotes();
+  if (p === 'rides') paneRides();
+  if (p === 'check') paneCheck();
   if (p === 'targets') {
     el.innerHTML = `<h2>Commute power band</h2><div class="rowset">${stepper('Lower limit', 'watts, 30 s average', 'bandLo', 5, 50, 600)}${stepper('Upper limit', 'watts, 30 s average', 'bandHi', 5, 50, 600)}</div>
       <h2>Cadence</h2><div class="rowset">${stepper('Lower', 'rpm', 'cadLo', 1, 50, 120)}${stepper('Upper', 'rpm', 'cadHi', 1, 50, 130)}</div>
+      <h2>Power bar</h2><div class="rowset">${stepper('Amber zone', 'watts above the band before the bar turns red', 'overW', 5, 5, 80)}</div>
+      <h2>Coast to stops</h2><div class="rowset">${stepper('Arrive at', 'km/h, then brake lightly', 'coastV', 1, 5, 30)}</div>
+      <h2>Heart rate guardrail</h2><div class="rowset">${stepper('Green below', 'bpm', 'hrGreen', 1, 100, 200)}${stepper('Red above', 'bpm', 'hrRed', 1, 100, 210)}</div>
+      <p class="note">The bar under the power number shows your 5-second power, the white tick your 30-second average. Heart rate turns amber, then red, when you go past these limits; it stays neutral during an interval set.</p>
       <h2>Laps off the commute</h2><div class="rowset">${stepper('Auto lap', 'km, 0 = off', 'autolapKm', 1, 0, 50)}</div>`;
     bindSteppers();
   }
@@ -795,7 +875,9 @@ function showSummary() {
   set('s-bikes', ex == null ? 'Needs 90 s of steady riding on the canals' : `${ne ? 'Netekanaal ' + f1(ne.ex) : ''}${ne && al ? ' · ' : ''}${al ? 'Albertkanaal ' + f1(al.ex) : ''} · P@45 ${Math.round(bc.p45n)} W · ${bc.n} s`);
   const wa = ride.windN ? ride.windSum / ride.windN : null;
   set('s-wind', wa == null ? '–' : Math.abs(wa) < 0.5 ? 'Calm' : Math.round(Math.abs(wa) * 3.6) + ' km/h'); set('s-windv', wa == null || Math.abs(wa) < 0.5 ? 'on average' : wa > 0 ? 'avg headwind' : 'avg tailwind');
-  $('s-laps').innerHTML = ride.laps.filter(l => l.time > 5).map(l => `<tr><td>${l.no}. ${l.name}${l.partial && l.k != null ? ' <span class="lbl">(part)</span>' : ''}</td><td><span class="num">${fmtT(l.time)}</span></td><td class="${l.newBest ? 'best' : ''}">${l.delta != null ? (l.newBest ? 'best ' : '') + fmtD(l.delta) : '–'}</td><td>${l.avgW != null ? l.avgW : '–'}</td><td>${l.dist > 0 ? (l.dist / l.time * 3.6).toFixed(1) : '–'}</td></tr>`).join('');
+  const shown = ride.laps.filter(l => l.time > 5); document.querySelector('#summary .laps').classList.toggle('dense', shown.length > 6);
+  $('s-laps').innerHTML = shown.map(l => `<tr class="${l.kind === 'easy' ? 'easy' : ''}"><td>${l.no}. ${l.name}${l.partial && l.k != null ? ' <span class="lbl">(part)</span>' : ''}</td><td><span class="num">${fmtT(l.time)}</span></td><td class="${l.newBest ? 'best' : ''}">${l.delta != null ? (l.newBest ? 'best ' : '') + fmtD(l.delta) : '–'}</td><td>${l.avgW != null ? l.avgW : '–'}</td><td>${l.dist > 0 ? (l.dist / l.time * 3.6).toFixed(1) : '–'}</td></tr>`).join('');
+  $('s-data').hidden = demo || !REC.last;
   const sn = $('s-notes'); sn.hidden = !NOTES.length; set(sn, NOTES.length === 1 ? 'Send 1 note to Claude' : `Send ${NOTES.length} notes to Claude`);
   sm.hidden = false;
 }
@@ -885,6 +967,150 @@ $('s-notes').addEventListener('click', shareNotes);
 setInterval(() => { $('b-lap').classList.toggle('dim', !(ride && ride.started && !ride.done)); }, 500);
 saveNotes();
 
+
+/* ---------------- ride recorder: every second + the phone's motion sensors ---------------- */
+if (S.pFront == null) S.pFront = 8.0; if (S.pRear == null) S.pRear = 5.4;
+const MO = { n: 0, na: 0, nr: 0, ax: 0, ay: 0, az: 0, gx: 0, gy: 0, gz: 0, m: 0, m2: 0, mx: -1e9, mn: 1e9, ra: 0, rb: 0, rg: 0, hz: 0, t: performance.now() };
+window.addEventListener('devicemotion', e => {
+  const a = e.acceleration, g = e.accelerationIncludingGravity, r = e.rotationRate;
+  if (!g || g.x == null) return;
+  MO.n++; MO.gx += g.x; MO.gy += g.y; MO.gz += g.z;
+  const m = Math.hypot(g.x, g.y, g.z); MO.m += m; MO.m2 += m * m; if (m > MO.mx) MO.mx = m; if (m < MO.mn) MO.mn = m;
+  if (a && a.x != null) { MO.na++; MO.ax += a.x; MO.ay += a.y; MO.az += a.z; }
+  if (r && r.alpha != null) { MO.nr++; MO.ra += r.alpha; MO.rb += r.beta; MO.rg += r.gamma; }
+});
+function moTake() {   // per-second summary of ~60 samples, then reset
+  const o = MO, now_ = performance.now(), dt = (now_ - o.t) / 1000; o.t = now_;
+  if (!o.n) return null;
+  const f = (v, d = 3) => Math.round(v * 10 ** d) / 10 ** d, mean = o.m / o.n;
+  const out = { ax: o.na ? f(o.ax / o.na) : null, ay: o.na ? f(o.ay / o.na) : null, az: o.na ? f(o.az / o.na) : null,
+    gx: f(o.gx / o.n), gy: f(o.gy / o.n), gz: f(o.gz / o.n), vib: f(Math.sqrt(Math.max(0, o.m2 / o.n - mean * mean))), pp: f(o.mx - o.mn),
+    ra: o.nr ? f(o.ra / o.nr, 2) : null, rb: o.nr ? f(o.rb / o.nr, 2) : null, rg: o.nr ? f(o.rg / o.nr, 2) : null, hz: Math.round(o.n / Math.max(dt, 0.2)) };
+  MO.hz = out.hz;
+  Object.assign(o, { n: 0, na: 0, nr: 0, ax: 0, ay: 0, az: 0, gx: 0, gy: 0, gz: 0, m: 0, m2: 0, mx: -1e9, mn: 1e9, ra: 0, rb: 0, rg: 0 });
+  return out;
+}
+setInterval(() => { if (!(ride && ride.started && !ride.done && REC.id)) moTake(); }, 1000);   // keep windows at 1 s when not recording
+const COLS = ['time_ms', 'elapsed_s', 'lat', 'lon', 'gps_acc_m', 'gps_speed_ms', 'speed_ms', 'speed_src', 'dist_m', 'route_s_m', 'lap', 'power_w', 'cadence_rpm', 'hr_bpm', 'wheel_speed_ms', 'heading_deg', 'wind_ms', 'wind_from_deg', 'headwind_ms', 'acc_x', 'acc_y', 'acc_z', 'grav_x', 'grav_y', 'grav_z', 'vib_rms', 'vib_pp', 'rot_alpha', 'rot_beta', 'rot_gamma', 'motion_hz'];
+const REC = { id: null, rows: [], chunk: 0, meta: null, q: Promise.resolve(), last: null };
+let dbP = null;
+function db() {
+  return dbP || (dbP = new Promise((res, rej) => {
+    const q = indexedDB.open('hud-rides', 1);
+    q.onupgradeneeded = () => { const d = q.result; d.createObjectStore('rides', { keyPath: 'id' }); d.createObjectStore('chunks', { keyPath: ['id', 'i'] }); };
+    q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error);
+  }));
+}
+async function tx(store, mode, fn) {
+  const d = await db();
+  return new Promise((res, rej) => { const t = d.transaction(store, mode); const r = fn(t.objectStore(store)); t.oncomplete = () => res(r && r.result); t.onerror = () => rej(t.error); });
+}
+const put = (store, v) => tx(store, 'readwrite', o => o.put(v));
+const later = fn => { REC.q = REC.q.then(fn).catch(e => console.warn('recorder', e)); return REC.q; };
+function recStart(t) {
+  REC.id = t; REC.rows = []; REC.chunk = 0;
+  REC.meta = { id: t, t0: t, version: VERSION, dir: match.route ? match.route.dir : null, chain: chainNow().name, front: S.pFront, rear: S.pRear, weight: S.weight, n: 0, done: false };
+  const meta = Object.assign({}, REC.meta); later(() => put('rides', meta)); later(prune);
+}
+function recRow(t, s, p1) {
+  const g = live.gps && t - live.gpsT < 3000 ? live.gps : null, wxx = W(), hd = travelHead(), mo = moTake() || {};
+  const r1 = (v, d = 1) => v == null || isNaN(v) ? null : Math.round(v * 10 ** d) / 10 ** d;
+  REC.rows.push([t, r1((t - ride.t0) / 1000, 0), g ? r1(g.lat, 6) : null, g ? r1(g.lon, 6) : null, g ? r1(g.acc, 1) : null, g ? r1(live.gv, 2) : null,
+    r1(live.v, 2), live.vsrc, r1(ride.dist, 1), s == null ? null : r1(s, 1), ride.laps.length, p1, live.cad, live.hr != null && t - live.hrT < 5000 ? live.hr : null,
+    live.wv == null ? null : r1(live.wv, 2), hd == null ? null : r1(hd, 0), wxx ? r1(wxx.ws, 2) : null, wxx ? r1(wxx.wd, 0) : null, wxx && hd != null ? r1(headComp(wxx, hd), 2) : null,
+    mo.ax, mo.ay, mo.az, mo.gx, mo.gy, mo.gz, mo.vib, mo.pp, mo.ra, mo.rb, mo.rg, mo.hz]);
+  REC.meta.n++;
+  if (REC.rows.length >= 15) recFlush();
+}
+function recFlush() {
+  if (!REC.id) return REC.q;
+  const id = REC.id, rows = REC.rows, i = rows.length ? REC.chunk++ : null, meta = Object.assign({}, REC.meta); REC.rows = [];
+  return later(async () => { if (i != null) await put('chunks', { id, i, rows }); await put('rides', meta); });
+}
+function recFinish() {
+  Object.assign(REC.meta, { done: true, total: ride.total, dist: Math.round(ride.dist), avgW: ride.pwN ? Math.round(ride.pwSum / ride.pwN) : null, full: !!ride.full });
+  recFlush(); REC.last = REC.id; REC.id = null;
+}
+document.addEventListener('visibilitychange', () => { if (document.hidden) recFlush(); });
+async function prune() {   // keep the newest 40 rides
+  const all = (await tx('rides', 'readonly', o => o.getAll())) || [];
+  const old = all.sort((a, b) => b.id - a.id).slice(40);
+  for (const r of old) { await tx('chunks', 'readwrite', o => o.delete(IDBKeyRange.bound([r.id, 0], [r.id, 1e9]))); await tx('rides', 'readwrite', o => o.delete(r.id)); }
+}
+async function rideCSV(id) {
+  await recFlush();
+  const meta = await tx('rides', 'readonly', o => o.get(id));
+  const chunks = (await tx('chunks', 'readonly', o => o.getAll(IDBKeyRange.bound([id, 0], [id, 1e9])))) || [];
+  chunks.sort((a, b) => a.i - b.i);
+  const head = ['# Alpha HUD ride log', `# app ${meta.version}`, `# start ${new Date(meta.t0).toISOString()} (local ${new Date(meta.t0).toLocaleString('nl-BE')})`,
+    `# route ${meta.dir || 'off the commute'}`, `# chain ${meta.chain}`, `# tyres front ${meta.front} bar, rear ${meta.rear} bar`, `# rider weight setting ${meta.weight} kg`,
+    `# finished ${meta.done ? 'yes' : 'no (app closed during the ride)'}`,
+    '# motion: phone axes as Android reports them, 1-second means; acc_* without gravity, grav_* with gravity (gives the mount angle);',
+    '# vib_rms = standard deviation of |acceleration incl. gravity| within the second (road roughness), vib_pp = its peak-to-peak; rot_* in deg/s',
+    COLS.join(',')];
+  return head.concat(chunks.flatMap(c => c.rows).map(r => r.map(v => v == null ? '' : v).join(','))).join('\n') + '\n';
+}
+async function shareRide(id) {
+  try {
+    const csv = await rideCSV(id), d = new Date(id), p2 = n => String(n).padStart(2, '0');
+    const name = `alpha-ride-${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}.csv`;
+    const file = new File([csv], name, { type: 'text/csv' });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file], title: name }); return; } catch (e) { if (e && e.name === 'AbortError') return; }
+    }
+    const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = name; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000); toast('Saved to Downloads · ' + name, 'ok');
+  } catch (e) { toast('Could not export the ride', 'err'); }
+}
+async function paneRides() {
+  const el = $('pane'); let rides = [];
+  try { rides = ((await tx('rides', 'readonly', o => o.getAll())) || []).sort((a, b) => b.id - a.id); } catch (e) {}
+  const dur = r => r.total ? fmtT(r.total) : fmtT(r.n);
+  el.innerHTML = `<h2>Motion sensors</h2><div class="field"><div class="fl"><b>${MO.hz ? 'Working · ' + MO.hz + ' readings a second' : 'No readings yet'}</b>Logged every second with your ride: road vibration, acceleration, mount angle and turning</div></div>
+    <h2>Tyre pressures for the next rides</h2><div class="rowset">${stepper('Front', 'bar', 'pFront', 0.05, 3, 10, v => v.toFixed(2))}${stepper('Rear', 'bar', 'pRear', 0.05, 2, 10, v => v.toFixed(2))}</div>
+    <h2>Recorded rides · ${rides.length}</h2>
+    ${rides.length ? `<div class="nlist">${rides.map(r => `<div class="field" style="display:flex"><div class="fl" style="flex:1"><b>${dayStr(r.t0)} ${hhmm(r.t0)} · ${r.dir === 'AM' ? 'Lier → Exxon' : r.dir === 'PM' ? 'Exxon → Lier' : 'Free ride'}</b><span>${dur(r)} · ${r.dist != null ? (r.dist / 1000).toFixed(1) + ' km · ' : ''}${r.avgW != null ? r.avgW + ' W · ' : ''}${r.n} s logged${r.done ? '' : ' · unfinished'}</span></div><button class="btn small" data-share="${r.id}" style="flex:none">Share file</button></div>`).join('')}</div>`
+      : '<p class="note">No rides recorded yet. Every ride is logged second by second from the moment the clock starts, and kept here (the newest 40).</p>'}
+    <p class="note">Share file opens Android's share menu with a CSV of the whole ride (power, heart rate, cadence, GPS, wind and the motion data). Send it to Claude for the ride analysis.</p>`;
+  bindSteppers({ pFront: v => v.toFixed(2), pRear: v => v.toFixed(2) });
+  el.querySelectorAll('[data-share]').forEach(b => b.addEventListener('click', () => shareRide(+b.dataset.share)));
+}
+$('s-data').addEventListener('click', () => { if (REC.last) shareRide(REC.last); });
+
+
+/* ---------------- pre-ride check: one glance before Start riding ---------------- */
+if (S.pAt == null) S.pAt = 0;
+async function paneCheck() {
+  const el = $('pane'), t = Date.now();
+  let bat = null; try { if (navigator.getBattery) bat = await navigator.getBattery(); } catch (e) {}
+  if (menuPane !== 'check') return;
+  const row = (st, title, sub, btn = '') => `<div class="field ck ${st}"><i></i><div class="fl" style="flex:1"><b>${title}</b>${sub}</div>${btn}</div>`;
+  const sOn = k => sensors[k].state === 'on', fresh = (v, tt, ms) => v != null && t - tt < ms;
+  const pw = sOn('power') && fresh(live.p, live.pT, 6000), hr = sOn('hr') && fresh(live.hr, live.hrT, 8000);
+  const g = live.gps && t - live.gpsT < 10000 ? live.gps : null;
+  const days = S.pAt ? Math.floor((t - S.pAt) / 864e5) : null, c = chainNow(), cs = chainState(c), off = loadJSON('hud.offline', null), w = W();
+  const rows = [
+    row(pw ? 'ok' : 'bad', 'Power meter', pw ? `${live.p} W · connected` : 'Not connected · pedal once, or tap Connect', pw ? '' : '<button class="btn small" data-con="power">Connect</button>'),
+    row(hr ? 'ok' : 'warn', 'Heart rate', hr ? `${live.hr} bpm · connected` : 'Not connected', hr ? '' : '<button class="btn small" data-con="hr">Connect</button>'),
+    row(g && g.acc < 20 ? 'ok' : g ? 'warn' : 'bad', 'GPS', g ? `±${Math.round(g.acc)} m${match.route ? ' · on the commute, ' + (match.route.dir === 'AM' ? 'morning' : 'evening') : ' · off the commute'}` : 'No fix yet · step outside for a moment'),
+    row(bat == null ? 'warn' : bat.charging || bat.level >= 0.6 ? 'ok' : bat.level >= 0.35 ? 'warn' : 'bad', 'Phone battery', bat == null ? 'Unknown' : `${Math.round(bat.level * 100)} %${bat.charging ? ' · charging' : bat.level < 0.6 ? ' · the screen, GPS and cold use about 25 % per commute' : ''}`),
+    row(days == null ? 'warn' : days <= 3 ? 'ok' : 'warn', 'Tyre pressures', `${S.pFront.toFixed(2)} / ${S.pRear.toFixed(2)} bar · ${days == null ? 'not checked yet' : days === 0 ? 'checked today' : 'checked ' + days + ' day' + (days > 1 ? 's' : '') + ' ago'}`, '<button class="btn small" id="ck-p">Checked now</button>'),
+    row(cs === 'good' ? 'ok' : cs === 'warn' ? 'warn' : 'bad', 'Chain', `${esc2(c.name)} · ${Math.round(c.mw / 1000)} of ${S.chainKm} km since wax · ${chainWord(c).toLowerCase()}`),
+    row(off ? 'ok' : 'warn', 'Offline map', off ? 'Saved ' + off : 'Not downloaded · Menu → Offline map, on wifi'),
+    row(w && wxFresh() ? 'ok' : 'warn', 'Weather', w ? `${w.T.toFixed(1)} °C · wind ${compass(w.wd)} ${Math.round(w.ws * 3.6)} km/h${wxFresh() ? '' : ' · older than 3 h'}` : 'No reading yet'),
+  ];
+  const bad = rows.filter(r => r.includes('ck bad')).length;
+  el.innerHTML = `<div class="rowset"><button class="btn go" id="ck-go">${bad ? 'Start anyway' : 'Start riding'}</button><button class="btn" id="ck-re">Check again</button></div>
+    <h2>Pre-ride check${bad ? ` · ${bad} to fix` : ' · all good'}</h2><div class="cklist">${rows.join('')}</div>
+    <h2>Tyre pressures</h2><div class="rowset">${stepper('Front', 'bar', 'pFront', 0.05, 3, 10, v => v.toFixed(2))}${stepper('Rear', 'bar', 'pRear', 0.05, 2, 10, v => v.toFixed(2))}</div>`;
+  bindSteppers();
+  $('ck-go').addEventListener('click', goRide);
+  $('ck-re').addEventListener('click', () => paneCheck());
+  $('ck-p').addEventListener('click', () => { S.pAt = Date.now(); saveS(); paneCheck(); });
+  el.querySelectorAll('[data-con]').forEach(b => b.addEventListener('click', () => (se => se.device ? se.connect() : se.pick())(sensors[b.dataset.con]).then(() => paneCheck()).catch(() => toast('Not connected', 'err'))));
+}
+const esc2 = x => String(x).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
+
 /* ---------------- boot ---------------- */
 async function boot() {
   mapv = new MapView($('mapbox'), $('mapcv'), $('aheadcv'));
@@ -892,6 +1118,7 @@ async function boot() {
   try {
     const D = await (await fetch('data/route.json')).json();
     for (const dir of ['AM', 'PM']) routes[dir] = new Route(dir, D.dirs[dir], D.lat0);
+    for (const dir of ['AM', 'PM']) routes[dir].stops = (STOPS[dir] || []).map(([s, label, kind]) => ({ s, label, kind }));
     applySavedBests();
   } catch (e) { toast('Route data missing', 'err'); }
   renderGarage();
@@ -904,6 +1131,6 @@ async function boot() {
   if (qs.get('demo')) { await startDemo(+qs.get('demo'), +(qs.get('seek') || 0)); if (qs.get('screen')) show(qs.get('screen')); if (qs.get('iv')) { ivStart(); for (let i = 0; i < +qs.get('iv'); i++) demoStep(true); } render(true); }
   else startGPS();
   if (qs.get('menu')) { openMenu(); pane(qs.get('menu')); }
-  window.__hud = { ride: () => ride, match, routes, iv: () => iv, live, finishRide, show, demoStep };
+  window.__hud = { ride: () => ride, match, routes, iv: () => iv, live, finishRide, show, demoStep, REC, rideCSV, MO, onPos };
 }
 boot();

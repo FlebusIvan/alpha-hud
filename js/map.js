@@ -96,12 +96,44 @@ export class MapView {
       c.strokeStyle = '#38bdf8'; c.lineWidth = 5; c.stroke();
       // lap end marker
       if (f.lapEnd != null && f.lapEnd > s && f.lapEnd - s < span) this._gate(c, P, rt, f.lapEnd);
-      // bends ahead
+      // coast marker: stop pedalling here and roll up to the stop
+      if (f.coast != null && f.coast > s - 5 && f.coast - s < span) {
+        const qc = rt.at(f.coast), qn = rt.at(f.coast + 8); const [x1, y1] = P(qc.lat, qc.lon), [x2, y2] = P(qn.lat, qn.lon);
+        const dx = x2 - x1, dy = y2 - y1, L = Math.hypot(dx, dy) || 1, nx = -dy / L * 14, ny = dx / L * 14;
+        c.beginPath(); c.moveTo(x1 - nx, y1 - ny); c.lineTo(x1 + nx, y1 + ny); c.strokeStyle = '#07090a'; c.lineWidth = 8; c.stroke(); c.strokeStyle = '#4ade80'; c.lineWidth = 4; c.stroke();
+        c.font = '700 11px Inter, sans-serif'; const tw = c.measureText('COAST').width; const bx = x1 + Math.abs(nx) + 10, by = y1 - 9;
+        c.beginPath(); c.roundRect ? c.roundRect(bx, by, tw + 12, 18, 6) : c.rect(bx, by, tw + 12, 18); c.fillStyle = 'rgba(7,9,10,.9)'; c.fill(); c.lineWidth = 1.5; c.strokeStyle = '#4ade80'; c.stroke();
+        c.fillStyle = '#4ade80'; c.textBaseline = 'middle'; c.fillText('COAST', bx + 6, by + 9.5);
+      }
+      // known stops: traffic lights (amber), lock gate / crossing (cyan)
+      for (const p of (rt.stops || [])) {
+        if (p.s < s - 20 || p.s - s > span) continue;
+        const q = rt.at(p.s); const [X, Y] = P(q.lat, q.lon); const col = p.kind === 'light' ? '#f59e0b' : '#38bdf8';
+        c.beginPath(); c.roundRect ? c.roundRect(X - 7, Y - 11, 14, 22, 5) : c.rect(X - 7, Y - 11, 14, 22); c.fillStyle = '#07090a'; c.fill(); c.lineWidth = 2.5; c.strokeStyle = col; c.stroke();
+        c.beginPath(); c.arc(X, Y - 4, 3, 0, 2 * Math.PI); c.fillStyle = col; c.fill();
+      }
+      // bends ahead: level road-sign chevrons beside the line, on the outside of the bend, pointing the way the road turns
       for (const b of rt.bends) {
-        if (b.apex < s || b.apex - s > span) continue;
-        const q = rt.at(b.apex); const [X, Y] = P(q.lat, q.lon); const nx = f.next && b === f.next;
-        c.beginPath(); c.arc(X, Y, nx ? 7 : 4.5, 0, 2 * Math.PI); c.fillStyle = '#07090a'; c.fill();
-        c.lineWidth = nx ? 3 : 2; c.strokeStyle = b.sev === 0 ? '#7dd3fc' : (nx && f.warn ? '#fb7185' : '#f59e0b'); c.stroke();
+        if (b.apex < s + 10 || b.apex - s > Math.min(span, 650)) continue;
+        const qa = rt.at(b.apex), q0 = rt.at(b.apex - 25), q1 = rt.at(b.apex + 25);
+        const A = P(qa.lat, qa.lon), B0 = P(q0.lat, q0.lon), B1 = P(q1.lat, q1.lon);
+        let ix = A[0] - B0[0], iy = A[1] - B0[1], ox = B1[0] - A[0], oy = B1[1] - A[1];
+        const li = Math.hypot(ix, iy) || 1, lo = Math.hypot(ox, oy) || 1; ix /= li; iy /= li; ox /= lo; oy /= lo;
+        const right = ix * oy - iy * ox > 0;                      // screen y points down: positive cross = turning right
+        const dx = right ? -iy : iy, dy = right ? ix : -ix;       // arrow direction: across the road, towards the turn
+        let cx2 = -(ox - ix), cy2 = -(oy - iy); const lc = Math.hypot(cx2, cy2);
+        if (lc < 1e-3) { cx2 = -dx; cy2 = -dy; } else { cx2 /= lc; cy2 /= lc; }
+        const nx = f.next && b === f.next, col = b.sev === 0 ? '#7dd3fc' : (nx && f.warn ? '#fb7185' : '#f59e0b');
+        const n = b.sev + 1, sz = nx ? 1.25 : 1, off = 30 * sz;
+        // keep the sign level on screen, like a road sign: beside the line on the outside, pointing left or right
+        const X = A[0] + (right ? -1 : 1) * (off + 6), Y = A[1], ang = right ? 0 : Math.PI;
+        c.save(); c.translate(X, Y); c.rotate(ang); c.scale(sz, sz);
+        const wd = 10 + n * 8;
+        c.beginPath(); c.roundRect ? c.roundRect(-wd / 2, -11, wd, 22, 6) : c.rect(-wd / 2, -11, wd, 22);
+        c.fillStyle = 'rgba(7,9,10,.88)'; c.fill(); c.lineWidth = 1.5; c.strokeStyle = col; c.stroke();
+        c.strokeStyle = col; c.lineWidth = 3; c.lineCap = 'round'; c.lineJoin = 'round';
+        for (let k = 0; k < n; k++) { const x0 = -wd / 2 + 7 + k * 8; c.beginPath(); c.moveTo(x0, -6); c.lineTo(x0 + 5, 0); c.lineTo(x0, 6); c.stroke(); }
+        c.restore();
       }
     } else if (this.trail.length > 1) {
       c.beginPath(); this.trail.forEach((p, i) => { const [X, Y] = P(p[0], p[1]); i ? c.lineTo(X, Y) : c.moveTo(X, Y); });
@@ -144,6 +176,7 @@ export class MapView {
     for (let d = 0; d <= L; d += 10) { const i = Math.round((s + d) / rt.step); const k = i < rt.n ? rt.kappa[i] : 0; const x = X(d), y = Y(k); d ? c.lineTo(x, y) : c.moveTo(x, y); }
     c.strokeStyle = '#38bdf8'; c.lineWidth = 2.5; c.lineCap = 'round'; c.lineJoin = 'round'; c.stroke();
     if (lapEnd != null && lapEnd - s < L && lapEnd > s) { const x = X(lapEnd - s); c.strokeStyle = '#eef2f4'; c.lineWidth = 2; c.setLineDash([2, 2]); c.beginPath(); c.moveTo(x, 2); c.lineTo(x, h - 2); c.stroke(); c.setLineDash([]); }
+    for (const p of (rt.stops || [])) { const d = p.s - s; if (d < 0 || d > L) continue; const x = X(d); c.strokeStyle = p.kind === 'light' ? '#f59e0b' : '#38bdf8'; c.lineWidth = 3; c.beginPath(); c.moveTo(x, 3); c.lineTo(x, h - 3); c.stroke(); }
     for (const b of rt.bends) {
       const d = b.apex - s; if (d < 0 || d > L) continue;
       const i = Math.round(b.apex / rt.step); const x = X(d), y = Y(rt.kappa[i] || 0);
