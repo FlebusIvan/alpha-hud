@@ -3,14 +3,14 @@ import { Sensor } from './ble.js';
 import { MapView, corridorTiles, TILEJSON } from './map.js';
 import { BikeCheck, fetchWeather, headComp, windWatts, compass, BIKE, CRR, G, KSH } from './physics.js';
 
-const VERSION = '1.12.1';
+const VERSION = '1.13.1';
 const $ = id => document.getElementById(id);
 const stage = $('stage');
 const qs = new URLSearchParams(location.search);
 
 /* ---------------- settings ---------------- */
 const DEF = { bandLo: 195, bandHi: 205, cadLo: 85, cadHi: 92, autolapKm: 5, aLat: 2.0, circ: 0, weight: 101.9, chainKm: 500,
-  wk: { name: 'VO2 max', reps: 5, work: 180, rest: 180, lo: 315, hi: 330, restW: 150 }, demoSpeed: 10 };
+  wk: { name: 'VO2 max', reps: 5, work: 180, rest: 180, lo: 315, hi: 330, restW: 150, smooth: 10 }, demoSpeed: 10 };
 function loadJSON(k, d) { try { const v = JSON.parse(localStorage.getItem(k)); return v == null ? d : v; } catch (e) { return d; } }
 function saveJSON(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
 const S = Object.assign({}, DEF, loadJSON('hud.settings', {})); S.wk = Object.assign({}, DEF.wk, S.wk || {});
@@ -107,12 +107,12 @@ const sink = {
   wheel(revs, dt) {
     const circ = (S.circ || 2105) / 1000;
     live.wv = dt > 0 ? revs * circ / dt : 0; live.wT = now();
-    calib.revs += revs;
+    calib.pend += revs;
   },
   status() { renderSensors(); },
 };
 const sensors = { power: new Sensor('power', sink), hr: new Sensor('hr', sink), speed: new Sensor('speed', sink) };
-const calib = { revs: 0, dist: 0 };           // wheel circumference auto calibration against GPS
+const calib = { revs: 0, dist: 0, pend: 0 };  // wheel circumference auto calibration against GPS (only clean stretches count; slow bits are skipped, not reset)
 
 /* ---------------- GPS ---------------- */
 let watchId = null, lastFix = null;
@@ -133,7 +133,8 @@ function onPos(lat, lon, acc, spd, head, t) {
     if (d > 2) lastFix.head = Math.atan2((lon - prev.lon) * Math.cos(lat * Math.PI / 180), lat - prev.lat);
     else lastFix.head = prev.head;
     if (ride && ride.started && (acc || 5) < 30 && d < 200) ride.dist += d;
-    if ((acc || 5) < 15 && spd > 5.5 && live.wv != null && now() - live.wT < 2000) calib.dist += d; else calib.revs = calib.dist = 0, calib.reset = true;
+    if ((acc || 5) < 15 && spd > 5.5 && d < 200 && live.wv != null && now() - live.wT < 2000) { calib.dist += d; calib.revs += calib.pend; }
+    calib.pend = 0;
   }
   if (head != null && !isNaN(head) && spd > 2) lastFix.head = head * Math.PI / 180;
   live.gps = lastFix; live.gpsT = t; live.gv = spd || 0;
@@ -290,12 +291,14 @@ function second() {
   if (live.wv != null && t - live.wT > 3000) live.wv = 0;
   if (p1 != null) { buf.push(p1); if (buf.length > 30) buf.shift(); }
   // speed source
-  const wheelOk = sensors.speed.state === 'on' && live.wv != null;
+  const wheelOk = sensors.speed.state === 'on' && live.wv != null && S.circ > 0;   // until the wheel size is known, GPS stays the speed source
   if (demo) { live.v = demo.v; live.vsrc = 'demo'; }
   else if (wheelOk) { live.v = live.wv; live.vsrc = 'wheel'; }
   else { live.v = live.gps && t - live.gpsT < 5000 ? live.gv : (live.gps ? 0 : null); live.vsrc = 'GPS'; }
-  // wheel calibration: after 1.5 km of clean GPS + wheel data
-  if (calib.dist > 1500 && calib.revs > 0) { const c = calib.dist / calib.revs * 1000; if (c > 1200 && c < 2400) { S.circ = S.circ ? Math.round(S.circ * 0.7 + c * 0.3) : Math.round(c); saveS(); } calib.dist = calib.revs = 0; }
+  // wheel calibration: first value after 800 m of clean GPS + wheel data, then refined every 1.5 km; a jump over 10 % means the sensor moved wheels
+  if (calib.dist > (S.circ ? 1500 : 800) && calib.revs > 0) { const c = calib.dist / calib.revs * 1000;
+    if (c > 1200 && c < 2400) { const first = !S.circ; S.circ = !S.circ || Math.abs(c - S.circ) / S.circ > 0.1 ? Math.round(c) : Math.round(S.circ * 0.7 + c * 0.3); saveS(); if (first) toast('Wheel size learned · ' + S.circ + ' mm · speed now from the sensor', 'ok'); }
+    calib.dist = calib.revs = 0; }
   if (!ride) return;
   const v = live.v || 0;
   if (!ride.started && !ride.done && v > 1.7) startRide(t);
@@ -604,7 +607,8 @@ function render(force) {
       set('i-sub', iv.state === 'work' ? (iv.rep < wk.reps ? `Then ${fmtT(wk.rest)} easy at ${wk.restW} W` : 'Last rep · empty the tank') : iv.state === 'rest' ? `Next: ${fmtT(wk.work)} at ${wk.lo}–${wk.hi} W` : `${fmtT(wk.work)} at ${wk.lo}–${wk.hi} W`);
     }
     const work = iv.state === 'work'; const lo = work || iv.state === 'idle' || iv.state === 'lead' || iv.state === 'done' ? wk.lo : wk.restW - 20, hi = work || iv.state !== 'rest' ? wk.hi : wk.restW + 20;
-    set('i-pw', p3 == null ? '–' : p3); bandUI('i-pw', null, work ? p3 : null, lo, hi);
+    const ps = Math.max(1, Math.min(30, wk.smooth || 10)), pI = avg(ps); set('i-pwl', `Power · ${ps} s`);
+    set('i-pw', pI == null ? '–' : pI); bandUI('i-pw', null, work ? pI : null, lo, hi);
     set('i-lapl', work || iv.state === 'idle' || iv.state === 'lead' ? 'Lap avg' : 'Last rep');
     const be = $('i-band'); set(be, iv.state === 'rest' ? `Easy ~${wk.restW}` : `Target ${wk.lo}–${wk.hi}`); be.className = 'band'; be.style.color = iv.state === 'rest' ? 'var(--cyan)' : 'var(--amber)';
     const idle = iv.state === 'idle' || iv.state === 'lead';
@@ -754,7 +758,7 @@ function pane(p) {
   }
   if (p === 'workout') {
     const w = S.wk, mm = v => fmtT(v);
-    el.innerHTML = `<h2>${w.name} set</h2><div class="rowset">${stepper('Reps', '', 'reps', 1, 1, 20, v => v, w)}${stepper('Work', 'min:s', 'work', 15, 15, 1800, mm, w)}${stepper('Target low', 'watts, 3 s', 'lo', 5, 50, 900, v => v, w)}${stepper('Target high', 'watts, 3 s', 'hi', 5, 50, 900, v => v, w)}${stepper('Recovery', 'min:s', 'rest', 15, 15, 1800, mm, w)}${stepper('Recovery power', 'watts', 'restW', 10, 0, 400, v => v, w)}</div>
+    el.innerHTML = `<h2>${w.name} set</h2><div class="rowset">${stepper('Reps', '', 'reps', 1, 1, 20, v => v, w)}${stepper('Work', 'min:s', 'work', 15, 15, 1800, mm, w)}${stepper('Target low', 'watts', 'lo', 5, 50, 900, v => v, w)}${stepper('Target high', 'watts', 'hi', 5, 50, 900, v => v, w)}${stepper('Power average', 'seconds', 'smooth', 5, 5, 30, v => v + ' s', w)}${stepper('Recovery', 'min:s', 'rest', 15, 15, 1800, mm, w)}${stepper('Recovery power', 'watts', 'restW', 10, 0, 400, v => v, w)}</div>
       <div class="rowset"><button class="btn go" id="w-go">Start the set</button><button class="btn warn" id="w-stop">Stop the set</button></div>`;
     bindSteppers();
     $('w-go').addEventListener('click', () => { closeMenu(); if (!ride) newRide(); show('scr-int'); ivStart(); });
@@ -836,7 +840,9 @@ function paneSensors() {
   const el = $('pane');
   el.innerHTML = '<h2>Sensors</h2>' + ['power', 'hr', 'speed'].map(k => { const se = sensors[k];
     return `<div class="field"><div class="fl"><b>${se.spec.label}</b>${se.state === 'off' ? 'Not connected' : se.name + ' · ' + se.state + (se.battery != null ? ' · battery ' + se.battery + '%' : '')}</div><div class="step"><button class="btn small" data-c="${k}" style="width:auto;padding:0 14px">${se.state === 'on' ? 'Switch' : 'Connect'}</button>${se.device ? `<button class="btn small warn" data-f="${k}" style="width:auto;padding:0 14px">Forget</button>` : ''}</div></div>`; }).join('') +
-    `<p class="note">Let the Garmin keep the pedals and strap on ANT+, so the phone can use Bluetooth. Wheel size for the speed sensor is learned from GPS: ${S.circ ? S.circ + ' mm' : 'not learned yet'}.</p>`;
+    `<div class="field"><div class="fl"><b>Wheel size</b>circumference in mm · 0 = learn from GPS</div><div class="step"><button data-circ="-5">−</button><output>${S.circ ? S.circ + ' mm' : 'learn'}</output><button data-circ="5">+</button></div></div>` +
+    `<p class="note">Let the Garmin keep the pedals and strap on ANT+, so the phone can use Bluetooth. ${S.circ ? 'The HUD keeps refining the wheel size from GPS on clean stretches.' : 'Until the wheel size is known, speed comes from GPS; it is learned after about 800 m of clean riding above 20 km/h.'} A 28-406 front wheel is about 1455 mm.</p>`;
+  el.querySelectorAll('[data-circ]').forEach(b => b.addEventListener('click', () => { const d = +b.dataset.circ; S.circ = !S.circ ? (d > 0 ? 1455 : 0) : Math.max(0, Math.min(2400, S.circ + d)); if (S.circ && S.circ < 1200) S.circ = 0; saveS(); paneSensors(); }));
   el.querySelectorAll('[data-c]').forEach(b => b.addEventListener('click', async () => { try { await sensors[b.dataset.c].pick(); } catch (e) {} paneSensors(); }));
   el.querySelectorAll('[data-f]').forEach(b => b.addEventListener('click', () => { sensors[b.dataset.f].forget(); paneSensors(); }));
 }
