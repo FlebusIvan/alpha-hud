@@ -3,7 +3,7 @@ import { Sensor } from './ble.js';
 import { MapView, corridorTiles, TILEJSON } from './map.js';
 import { BikeCheck, fetchWeather, headComp, windWatts, compass, BIKE, CRR, G, KSH } from './physics.js';
 
-const VERSION = '1.13.1';
+const VERSION = '1.14';
 const $ = id => document.getElementById(id);
 const stage = $('stage');
 const qs = new URLSearchParams(location.search);
@@ -160,14 +160,15 @@ function matchRoute(lat, lon, t) {
   }
   // choose a route: near its start, else by heading, else by time of day
   let best = null;
-  for (const dir of ['AM', 'PM']) {
+  const cands = S.routeSel && S.routeSel !== 'auto' && routes[S.routeSel] ? [S.routeSel] : ['AM', 'PM'];   // a picked route overrides the commute auto-match
+  for (const dir of cands) {
     const r = routes[dir]; if (!r) continue;
     const p = r.project(lat, lon, -1); if (p.d > 50) continue;
     let score = p.s;                               // prefer being near a route's start
     if (lastFix && lastFix.head != null && live.gv > 2) {
       let dh = Math.abs(((r.headingAt(p.s) - lastFix.head) * 180 / Math.PI) % 360); if (dh > 180) dh = 360 - dh;
       score = dh < 60 ? -1e6 + p.s : 1e6;
-    } else if (p.s > 400) score = (new Date().getHours() < 12) === (dir === 'AM') ? 1e5 : 2e5;
+    } else if (p.s > 400) score = !r.commute ? 1e5 : (new Date().getHours() < 12) === (dir === 'AM') ? 1e5 : 2e5;
     if (!best || score < best.score) best = { dir, p, score };
   }
   if (best && (best.score < 1e6)) setRoute(routes[best.dir], best.p, t);
@@ -247,6 +248,7 @@ function finishRide(auto) {
   }
   chainCredit(true);
   if (REC.id) recFinish();
+  if (S.routeSel && S.routeSel !== 'auto') { S.routeSel = 'auto'; saveS(); }   // a picked route is for one ride; next ride matches the commute again
   showSummary();
   const c = chainNow();
   if (!demo && chainState(c) !== 'good') setTimeout(() => toast(`${c.name}: ${Math.round(c.mw / 1000)} km since wax · ${chainWord(c).toLowerCase()}`, chainState(c) === 'bad' ? 'err' : ''), 1500);
@@ -312,7 +314,7 @@ function second() {
   if (live.hr != null && t - live.hrT < 5000) { ride.hrSum += live.hr; ride.hrN++; }
   // live bike check (same method as the ride reports) and wind along the way
   const hdeg = travelHead();
-  if (match.route && !ride.bike) ride.bike = new BikeCheck(match.route.dir, W(), S.weight + BIKE);
+  if (match.route && match.route.commute && !ride.bike) ride.bike = new BikeCheck(match.route.dir, W(), S.weight + BIKE);
   if (ride.bike) { ride.bike.wx = W(); ride.bike.M = S.weight + BIKE; ride.bike.push(t, live.v, p1, match.s != null ? hdeg : null); }
   if (W() && hdeg != null && v > 3) { ride.windSum += headComp(W(), hdeg); ride.windN++; }
   let lap = ride.laps[ride.laps.length - 1];
@@ -520,7 +522,7 @@ function render(force) {
   if (screen === 'scr-main') {
     set('m-clock', clock()); set('m-ride', rideTime == null ? 'Ready · starts when you roll' : 'Ride ' + fmtT(rideTime));
     set('m-mode', iv.state === 'work' || iv.state === 'rest' ? `Intervals ${iv.rep}/${S.wk.reps}` : '');
-    if (r && recD != null) { set('m-rec-lbl', 'vs record ' + fmtT(r.record.time)); pill('m-rec', recD, true); } else { set('m-rec-lbl', r ? (r.dir === 'AM' ? 'Morning' : 'Evening') + ' · record ' + fmtT(r.record.time) : ''); $('m-rec').hidden = true; }
+    if (r && recD != null) { set('m-rec-lbl', 'vs record ' + fmtT(r.record.time)); pill('m-rec', recD, true); } else { set('m-rec-lbl', r ? r.label + ' · record ' + fmtT(r.record.time) : ''); $('m-rec').hidden = true; }
     set('m-pw', p30 == null ? '–' : p30); const st = bandUI('m-pw', null, p30, S.bandLo, S.bandHi); barUI('m', avg(5), p30);
     const bandEl = $('m-band'); set(bandEl, (p30 == null ? 'Target' : st === 's-on' ? 'On target' : st === 's-low' ? 'Below' : 'Above') + ' · ' + S.bandLo + '–' + S.bandHi);
     bandEl.className = 'band ' + (p30 == null ? '' : st);
@@ -673,7 +675,7 @@ function loop(ts) {
 function renderGarage() {
   const r = match.route;
   $('g-gps').className = gpsSeen ? 'ok' : '';
-  set('g-route', r ? `On the commute · ${r.dir === 'AM' ? 'morning' : 'evening'}, ${r.from} → ${r.to}` : gpsSeen ? 'GPS ready · free ride, off the commute' : 'Waiting for GPS…');
+  set('g-route', r ? (r.commute ? `On the commute · ${r.label.toLowerCase()}, ${r.from} → ${r.to}` : `${r.label} · ${r.from} → ${r.to}`) : S.routeSel && S.routeSel !== 'auto' && routes[S.routeSel] ? `Route picked · ${routes[S.routeSel].label}, waiting for its start` : gpsSeen ? 'GPS ready · free ride, off the commute' : 'Waiting for GPS…');
   const w = W();
   set('g-wx', w ? `${w.T.toFixed(1)} °C · wind ${compass(w.wd)} ${Math.round(w.ws * 3.6)} km/h${w.gust ? ', gusts ' + Math.round(w.gust * 3.6) : ''}` : 'No weather yet · needs a connection once');
   set('g-wxs', w ? (demo ? w.src : `${w.src}, ${new Date(w.t).getHours()}:${pad(new Date(w.t).getMinutes())}`) : '');
@@ -840,8 +842,8 @@ function paneSensors() {
   const el = $('pane');
   el.innerHTML = '<h2>Sensors</h2>' + ['power', 'hr', 'speed'].map(k => { const se = sensors[k];
     return `<div class="field"><div class="fl"><b>${se.spec.label}</b>${se.state === 'off' ? 'Not connected' : se.name + ' · ' + se.state + (se.battery != null ? ' · battery ' + se.battery + '%' : '')}</div><div class="step"><button class="btn small" data-c="${k}" style="width:auto;padding:0 14px">${se.state === 'on' ? 'Switch' : 'Connect'}</button>${se.device ? `<button class="btn small warn" data-f="${k}" style="width:auto;padding:0 14px">Forget</button>` : ''}</div></div>`; }).join('') +
-    `<div class="field"><div class="fl"><b>Wheel size</b>circumference in mm · 0 = learn from GPS</div><div class="step"><button data-circ="-5">−</button><output>${S.circ ? S.circ + ' mm' : 'learn'}</output><button data-circ="5">+</button></div></div>` +
-    `<p class="note">Let the Garmin keep the pedals and strap on ANT+, so the phone can use Bluetooth. ${S.circ ? 'The HUD keeps refining the wheel size from GPS on clean stretches.' : 'Until the wheel size is known, speed comes from GPS; it is learned after about 800 m of clean riding above 20 km/h.'} A 28-406 front wheel is about 1455 mm.</p>`;
+    `<div class="field"><div class="fl"><b>Wheel size</b>circumference in mm · always fine-tuned from GPS</div><div class="step"><button data-circ="-5">−</button><output>${S.circ ? S.circ + ' mm' : 'learn'}</output><button data-circ="5">+</button></div></div>` +
+    `<p class="note">Let the Garmin keep the pedals and strap on ANT+, so the phone can use Bluetooth. ${S.circ ? 'This is the starting value. While you ride, the HUD keeps fine-tuning it from GPS: every 1.5 km of clean riding above 20 km/h it moves the value 30 % towards what it measured.' : 'No wheel size yet, so speed comes from GPS until it is learned (about 800 m of clean riding above 20 km/h). Tap + to start from 1455 mm, the size of a 28-406 front wheel; it is fine-tuned from GPS either way.'}</p>`;
   el.querySelectorAll('[data-circ]').forEach(b => b.addEventListener('click', () => { const d = +b.dataset.circ; S.circ = !S.circ ? (d > 0 ? 1455 : 0) : Math.max(0, Math.min(2400, S.circ + d)); if (S.circ && S.circ < 1200) S.circ = 0; saveS(); paneSensors(); }));
   el.querySelectorAll('[data-c]').forEach(b => b.addEventListener('click', async () => { try { await sensors[b.dataset.c].pick(); } catch (e) {} paneSensors(); }));
   el.querySelectorAll('[data-f]').forEach(b => b.addEventListener('click', () => { sensors[b.dataset.f].forget(); paneSensors(); }));
@@ -864,7 +866,7 @@ async function downloadMap() {
 /* ---------------- summary ---------------- */
 function showSummary() {
   const r = match.route, sm = $('summary');
-  set('s-title', r && ride.full ? `${r.dir === 'AM' ? 'Morning' : 'Evening'} ride · ${r.from} → ${r.to}` : 'Ride');
+  set('s-title', r && ride.full ? (r.commute ? `${r.label} ride · ${r.from} → ${r.to}` : `${r.label} · ${r.from} → ${r.to}`) : 'Ride');
   set('s-time', fmtT(ride.total));
   const rec = $('s-rec');
   if (ride.full) { rec.hidden = false; rec.className = 'pill ' + (ride.recDelta < 0 ? 'good' : 'bad'); set(rec, ride.newRecord ? `New record · ${fmtT(-ride.recDelta)} faster` : `${fmtT(Math.abs(ride.recDelta))} ${ride.recDelta < 0 ? 'faster' : 'slower'} than record ${fmtT(r.record.time)}`); }
@@ -1075,7 +1077,7 @@ async function paneRides() {
   el.innerHTML = `<h2>Motion sensors</h2><div class="field"><div class="fl"><b>${MO.hz ? 'Working · ' + MO.hz + ' readings a second' : 'No readings yet'}</b>Logged every second with your ride: road vibration, acceleration, mount angle and turning</div></div>
     <h2>Tyre pressures for the next rides</h2><div class="rowset">${stepper('Front', 'bar', 'pFront', 0.05, 3, 10, v => v.toFixed(2))}${stepper('Rear', 'bar', 'pRear', 0.05, 2, 10, v => v.toFixed(2))}</div>
     <h2>Recorded rides · ${rides.length}</h2>
-    ${rides.length ? `<div class="nlist">${rides.map(r => `<div class="field" style="display:flex"><div class="fl" style="flex:1"><b>${dayStr(r.t0)} ${hhmm(r.t0)} · ${r.dir === 'AM' ? 'Lier → Exxon' : r.dir === 'PM' ? 'Exxon → Lier' : 'Free ride'}</b><span>${dur(r)} · ${r.dist != null ? (r.dist / 1000).toFixed(1) + ' km · ' : ''}${r.avgW != null ? r.avgW + ' W · ' : ''}${r.n} s logged${r.done ? '' : ' · unfinished'}</span></div><button class="btn small" data-share="${r.id}" style="flex:none">Share file</button></div>`).join('')}</div>`
+    ${rides.length ? `<div class="nlist">${rides.map(r => `<div class="field" style="display:flex"><div class="fl" style="flex:1"><b>${dayStr(r.t0)} ${hhmm(r.t0)} · ${routes[r.dir] ? routes[r.dir].from + ' → ' + routes[r.dir].to : 'Free ride'}</b><span>${dur(r)} · ${r.dist != null ? (r.dist / 1000).toFixed(1) + ' km · ' : ''}${r.avgW != null ? r.avgW + ' W · ' : ''}${r.n} s logged${r.done ? '' : ' · unfinished'}</span></div><button class="btn small" data-share="${r.id}" style="flex:none">Share file</button></div>`).join('')}</div>`
       : '<p class="note">No rides recorded yet. Every ride is logged second by second from the moment the clock starts, and kept here (the newest 40).</p>'}
     <p class="note">Share file opens Android's share menu with a CSV of the whole ride (power, heart rate, cadence, GPS, wind and the motion data). Send it to Claude for the ride analysis.</p>`;
   bindSteppers({ pFront: v => v.toFixed(2), pRear: v => v.toFixed(2) });
@@ -1098,7 +1100,7 @@ async function paneCheck() {
   const rows = [
     row(pw ? 'ok' : 'bad', 'Power meter', pw ? `${live.p} W · connected` : 'Not connected · pedal once, or tap Connect', pw ? '' : '<button class="btn small" data-con="power">Connect</button>'),
     row(hr ? 'ok' : 'warn', 'Heart rate', hr ? `${live.hr} bpm · connected` : 'Not connected', hr ? '' : '<button class="btn small" data-con="hr">Connect</button>'),
-    row(g && g.acc < 20 ? 'ok' : g ? 'warn' : 'bad', 'GPS', g ? `±${Math.round(g.acc)} m${match.route ? ' · on the commute, ' + (match.route.dir === 'AM' ? 'morning' : 'evening') : ' · off the commute'}` : 'No fix yet · step outside for a moment'),
+    row(g && g.acc < 20 ? 'ok' : g ? 'warn' : 'bad', 'GPS', g ? `±${Math.round(g.acc)} m${match.route ? (match.route.commute ? ' · on the commute, ' + match.route.label.toLowerCase() : ' · on the route ' + match.route.from + ' → ' + match.route.to) : ' · off the commute'}` : 'No fix yet · step outside for a moment'),
     row(bat == null ? 'warn' : bat.charging || bat.level >= 0.6 ? 'ok' : bat.level >= 0.35 ? 'warn' : 'bad', 'Phone battery', bat == null ? 'Unknown' : `${Math.round(bat.level * 100)} %${bat.charging ? ' · charging' : bat.level < 0.6 ? ' · the screen, GPS and cold use about 25 % per commute' : ''}`),
     row(days == null ? 'warn' : days <= 3 ? 'ok' : 'warn', 'Tyre pressures', `${S.pFront.toFixed(2)} / ${S.pRear.toFixed(2)} bar · ${days == null ? 'not checked yet' : days === 0 ? 'checked today' : 'checked ' + days + ' day' + (days > 1 ? 's' : '') + ' ago'}`, '<button class="btn small" id="ck-p">Checked now</button>'),
     row(cs === 'good' ? 'ok' : cs === 'warn' ? 'warn' : 'bad', 'Chain', `${esc2(c.name)} · ${Math.round(c.mw / 1000)} of ${S.chainKm} km since wax · ${chainWord(c).toLowerCase()}`),
@@ -1107,12 +1109,17 @@ async function paneCheck() {
   ];
   const bad = rows.filter(r => r.includes('ck bad')).length;
   el.innerHTML = `<div class="rowset"><button class="btn go" id="ck-go">${bad ? 'Start anyway' : 'Start riding'}</button><button class="btn" id="ck-re">Check again</button></div>
+    <h2>Route for this ride</h2><div class="rowset rsel">${[['auto', 'Commute (auto)'], ...Object.keys(routes).filter(k => !routes[k].commute).map(k => [k, routes[k].from + ' → ' + routes[k].to])].map(([k, nm]) => `<button class="btn small${(S.routeSel || 'auto') === k ? ' go' : ''}" data-rsel="${k}">${nm}</button>`).join('')}</div>
+    <p class="note">A picked route counts for one ride only, then the HUD goes back to matching the commute.</p>
     <h2>Pre-ride check${bad ? ` · ${bad} to fix` : ' · all good'}</h2><div class="cklist">${rows.join('')}</div>
     <h2>Tyre pressures</h2><div class="rowset">${stepper('Front', 'bar', 'pFront', 0.05, 3, 10, v => v.toFixed(2))}${stepper('Rear', 'bar', 'pRear', 0.05, 2, 10, v => v.toFixed(2))}</div>`;
   bindSteppers();
   $('ck-go').addEventListener('click', goRide);
   $('ck-re').addEventListener('click', () => paneCheck());
   $('ck-p').addEventListener('click', () => { S.pAt = Date.now(); saveS(); paneCheck(); });
+  el.querySelectorAll('[data-rsel]').forEach(b => b.addEventListener('click', () => { S.routeSel = b.dataset.rsel; saveS();
+    if (match.route && (S.routeSel === 'auto' ? !match.route.commute : match.route.dir !== S.routeSel)) { match.route = null; match.s = null; match.i = -1; match.off = 0; renderGarage(); }
+    toast(S.routeSel === 'auto' ? 'Route · commute, matched automatically' : 'Route · ' + routes[S.routeSel].label, 'ok'); paneCheck(); }));
   el.querySelectorAll('[data-con]').forEach(b => b.addEventListener('click', () => (se => se.device ? se.connect() : se.pick())(sensors[b.dataset.con]).then(() => paneCheck()).catch(() => toast('Not connected', 'err'))));
 }
 const esc2 = x => String(x).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
@@ -1123,8 +1130,8 @@ async function boot() {
   fit();
   try {
     const D = await (await fetch('data/route.json')).json();
-    for (const dir of ['AM', 'PM']) routes[dir] = new Route(dir, D.dirs[dir], D.lat0);
-    for (const dir of ['AM', 'PM']) routes[dir].stops = (STOPS[dir] || []).map(([s, label, kind]) => ({ s, label, kind }));
+    for (const dir of Object.keys(D.dirs)) routes[dir] = new Route(dir, D.dirs[dir], D.lat0);
+    for (const dir of Object.keys(routes)) routes[dir].stops = (STOPS[dir] || []).map(([s, label, kind]) => ({ s, label, kind }));
     applySavedBests();
   } catch (e) { toast('Route data missing', 'err'); }
   renderGarage();

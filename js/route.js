@@ -17,8 +17,10 @@ export class Route {
     for (let i = 0; i < this.n; i++) { this.x[i] = d.pts[i][1] * this.kx; this.y[i] = d.pts[i][0] * this.ky; }
     this._headings();
     this.bends = this._bends();
-    this.from = dir === 'AM' ? 'Lier' : 'Exxon';
-    this.to = dir === 'AM' ? 'Exxon' : 'Lier';
+    this.from = d.from || (dir === 'AM' ? 'Lier' : 'Exxon');
+    this.to = d.to || (dir === 'AM' ? 'Exxon' : 'Lier');
+    this.label = d.label || (dir === 'AM' ? 'Morning' : 'Evening');   // 'Morning' | 'Evening' | 'To my sister' ...
+    this.commute = dir === 'AM' || dir === 'PM';
   }
   xy(lat, lon) { return [lon * this.kx, lat * this.ky]; }
 
