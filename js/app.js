@@ -3,7 +3,7 @@ import { Sensor } from './ble.js';
 import { MapView, corridorTiles, TILEJSON } from './map.js';
 import { BikeCheck, fetchWeather, headComp, windWatts, compass, BIKE, CRR, G, KSH } from './physics.js';
 
-const VERSION = '1.14';
+const VERSION = '1.15';
 const $ = id => document.getElementById(id);
 const stage = $('stage');
 const qs = new URLSearchParams(location.search);
@@ -15,6 +15,18 @@ function loadJSON(k, d) { try { const v = JSON.parse(localStorage.getItem(k)); r
 function saveJSON(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
 const S = Object.assign({}, DEF, loadJSON('hud.settings', {})); S.wk = Object.assign({}, DEF.wk, S.wk || {});
 const saveS = () => saveJSON('hud.settings', S);
+// 1.15: three interval sessions instead of one. 'route' blocks follow the push stretches of the ride; 'timed' sets run on the clock.
+const PRESETS = {
+  thr: { name: 'Threshold', type: 'route', lo: 285, hi: 295, restW: 160, smooth: 10, goal: 1320, slack: 20,
+    blocks: { AM: ['Netekanaal push', 'Albertkanaal push 1', 'Albertkanaal push 2', 'Albertkanaal push 5', 'Haven push'], PM: ['Haven push', 'Albertkanaal push 3', 'Albertkanaal push 4', 'Netekanaal push'] } },
+  vo2: { name: 'VO2 max', type: 'timed', reps: 5, sets: 1, work: 180, rest: 180, setRest: 300, lo: 315, hi: 330, restW: 150, smooth: 10, onTap: true },
+  s3015: { name: '30/15', type: 'timed', reps: 13, sets: 3, work: 30, rest: 15, setRest: 180, lo: 330, hi: 370, restW: 150, smooth: 3, onTap: false },
+};
+const PKEYS = ['thr', 'vo2', 's3015'];
+S.wks = S.wks || { sel: 'thr' };
+for (const k of PKEYS) S.wks[k] = Object.assign({}, PRESETS[k], S.wks[k] || {});
+if (!S.wks.migrated) { for (const f of ['reps', 'work', 'rest', 'lo', 'hi', 'restW', 'smooth']) if (S.wk[f] != null) S.wks.vo2[f] = S.wk[f]; S.wks.migrated = 1; saveS(); }
+const WK = () => S.wks[S.wks.sel] || S.wks.thr;
 if (S.cadLo === 78 && S.cadHi === 82) { S.cadLo = 85; S.cadHi = 92; saveS(); }   // 1.12: new cadence default
 
 /* ---------------- chain log ---------------- */
@@ -77,7 +89,8 @@ let routes = {}, mapv = null;
 const live = { p: null, pT: 0, hr: null, hrT: 0, cad: null, cadT: 0, wv: null, wT: 0, gps: null, gpsT: 0, gv: null, v: null, vsrc: 'GPS' };
 const buf = [];                                 // last 30 s of 1 Hz power
 let ride = null;                                // current ride (created on Start)
-let iv = { state: 'idle', rep: 0, t0: 0, dur: 0, avgs: [], sum: 0, n: 0 };
+const ivIdle = () => ({ state: 'idle', key: null, rep: 0, el: 0, dur: 0, avgs: [], sum: 0, n: 0, blocks: [], cur: null, onSec: 0, still: 0, push: 0, confirm: 0, warned: -1, goalHit: false });
+let iv = ivIdle();
 let screen = 'garage';
 
 /* ---------------- weather & wind ---------------- */
@@ -241,6 +254,7 @@ function finishRide(auto) {
   const t = now(); const last = ride.laps[ride.laps.length - 1]; if (last) last.final = true;
   if (last && last.k != null && (match.s == null || match.s < last.s1 - 150)) last.partial = true;   // finished mid-section: not a best lap
   closeLap(t, match.s); ride.done = true; ride.tEnd = t;
+  if (ivOn()) ivFinish(true);
   const r = match.route; ride.total = (t - ride.t0) / 1000;
   if (r && ride.sStart != null && ride.sStart < 400 && match.s != null && match.s > r.total - 150) {
     ride.full = true; ride.recDelta = ride.total + r.recordAt(ride.sStart) - r.record.time;
@@ -342,31 +356,167 @@ function second() {
   ivTick(t, p1);
 }
 
-/* ---------------- intervals ---------------- */
-function ivStart() {
-  if (iv.state !== 'idle' && iv.state !== 'done') return;
-  iv = { state: 'lead', rep: 0, t0: now(), dur: 5, avgs: [], sum: 0, n: 0 };
-  toast(`${S.wk.name} starts in 5 s`, 'ok'); render(true);
+/* ---------------- intervals: timed sets and route blocks ----------------
+   timed (VO2 max, 30/15): lead -> work -> rest -> (hold: waits until you push or tap) -> work ... -> done; a tap pauses a rep, a stop pauses it by itself
+   route (threshold): armed -> work (a block) -> armed ...; blocks start and end on the ticked push stretches of the ride,
+   a tap starts a free block anywhere (it joins a ticked stretch that begins while it runs), only seconds near the target count towards the goal */
+const avgArr = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0;
+const ivOn = () => iv.state !== 'idle' && iv.state !== 'done';
+const ivWork = () => iv.state === 'work';
+const P_ = () => S.wks[iv.key] || WK();                    // preset of the running session
+const isRoute = () => P_().type === 'route';
+const ivTotal = () => { const w = P_(); return w.reps * (w.sets || 1); };
+function ivPlan(r, w = P_()) {                            // ticked blocks on this route, in route order
+  if (w.type !== 'route' || !r) return [];
+  const names = (w.blocks || {})[r.dir] || [];
+  return r.sections.map((sec, k) => ({ sec, k })).filter(x => x.sec.kind === 'push' && names.includes(x.sec.name));
 }
-function ivStop() { iv = { state: 'idle', rep: 0, t0: 0, dur: 0, avgs: [], sum: 0, n: 0 }; render(true); }
+const ivDone = k => iv.blocks.some(b => b.k === k) || (iv.cur && iv.cur.k === k);
+function ivNext(r, s) { return s == null ? null : ivPlan(r).find(x => !ivDone(x.k) && s < x.sec.s1 - 200) || null; }
+function ivStart(key) {
+  if (ivOn()) return;
+  if (key && S.wks[key]) { S.wks.sel = key; saveS(); }
+  const w = WK(); iv = ivIdle(); iv.key = S.wks.sel;
+  if (w.type === 'route') {
+    iv.state = 'armed'; const n = ivPlan(match.route).length;
+    toast(n ? `${w.name} on · ${n} blocks on this route · tap for a block anywhere` : `${w.name} on · tap to start a block`, 'ok');
+  } else { iv.state = 'lead'; iv.dur = 5; toast(`${w.name} starts in 5 s`, 'ok'); }
+  render(true);
+}
+function ivFinish(quiet) {                                // end of the session, results stay on screen
+  if (iv.cur) ivEndBlock(now(), true);
+  if (!iv.key) { iv = ivIdle(); return; }
+  const st = ivStats(); iv.state = st.n ? 'done' : 'idle'; if (!st.n) iv = ivIdle();
+  if (!quiet && st.n) toast(isRoute() ? `Session done · ${fmtT(st.on)} at threshold · ${st.avg} W` : `Set done · ${st.n} reps · ${st.avg} W`, 'ok');
+  render(true);
+}
+function ivReset() { iv = ivIdle(); render(true); }
+function ivStats() {
+  if (isRoute()) {
+    const bs = iv.blocks.filter(b => !b.skipped).concat(iv.cur ? [iv.cur] : []);
+    const sec = bs.reduce((a, b) => a + b.el, 0), sum = bs.reduce((a, b) => a + b.sum, 0), n = bs.reduce((a, b) => a + b.n, 0), inb = bs.reduce((a, b) => a + b.inb, 0);
+    return { n: bs.length, sec, on: iv.onSec, avg: n ? Math.round(sum / n) : null, inb: sec ? Math.round(inb / sec * 100) : null };
+  }
+  return { n: iv.avgs.length, avg: iv.avgs.length ? Math.round(avgArr(iv.avgs)) : null };
+}
 function ivTick(t, p) {
-  if (iv.state === 'idle' || iv.state === 'done') return;
-  if ((iv.state === 'work') && p != null) { iv.sum += p; iv.n++; }
-  if ((t - iv.t0) / 1000 < iv.dur) return;
-  if (iv.state === 'lead') { iv.state = 'work'; iv.rep = 1; iv.t0 = t; iv.dur = S.wk.work; iv.sum = iv.n = 0; toast('Go · rep 1', 'ok'); }
-  else if (iv.state === 'work') {
-    iv.avgs.push(iv.n ? Math.round(iv.sum / iv.n) : 0);
-    if (iv.rep >= S.wk.reps) { iv.state = 'done'; toast(`Set done · avg ${Math.round(iv.avgs.reduce((a, b) => a + b, 0) / iv.avgs.length)} W`, 'ok'); }
-    else { iv.state = 'rest'; iv.t0 = t; iv.dur = S.wk.rest; toast(`Rep ${iv.rep} · ${iv.avgs[iv.avgs.length - 1]} W · recover`, 'ok'); }
-  } else if (iv.state === 'rest') { iv.state = 'work'; iv.rep++; iv.t0 = t; iv.dur = S.wk.work; iv.sum = iv.n = 0; toast('Go · rep ' + iv.rep, 'ok'); }
+  if (!ivOn() || !iv.key) return;
+  const v = live.v || 0;
+  if (isRoute()) ivRouteTick(t, p, v); else ivTimedTick(t, p, v);
 }
+function ivTimedTick(t, p, v) {
+  const w = P_();
+  if (iv.state === 'paused') {   // a stop pauses by itself and goes on once you roll and push again; a tapped pause waits for a tap
+    if (iv.autoP && v > 4 && p != null && p > w.lo - 60) { if (++iv.push >= 2) { iv.state = 'work'; iv.push = 0; iv.autoP = false; toast('Going on · rep ' + iv.rep, 'ok'); } } else iv.push = 0;
+    return;
+  }
+  if (iv.state === 'hold') {     // recovery is over: go when it is safe; pushing starts the rep by itself
+    iv.el++;
+    if (p != null && p >= w.lo - 20) { if (++iv.push >= 3) ivNextRep(3); } else iv.push = 0;
+    return;
+  }
+  if (iv.state === 'work') {
+    if (v < 1.5) { if (++iv.still >= 3) { iv.state = 'paused'; iv.autoP = true; iv.still = 0; toast('Paused · you stopped'); return; } } else iv.still = 0;
+    if (p != null) { iv.sum += p; iv.n++; }
+  }
+  if (++iv.el < iv.dur) return;
+  if (iv.state === 'lead') ivNextRep(0);
+  else if (iv.state === 'work') {
+    const a = iv.n ? Math.round(iv.sum / iv.n) : 0; iv.avgs.push(a);
+    if (iv.rep >= ivTotal()) { ivFinish(); return; }
+    const setEnd = iv.rep % w.reps === 0; iv.state = 'rest'; iv.el = 0; iv.dur = setEnd ? w.setRest : w.rest;
+    if (w.work >= 60) toast(`Rep ${iv.rep} · ${a} W · recover`, 'ok');
+    else if (setEnd) toast(`Set ${iv.rep / w.reps} done · ${Math.round(avgArr(iv.avgs.slice(-w.reps)))} W · recover`, 'ok');
+  } else if (iv.state === 'rest') {
+    const setEnd = iv.rep % w.reps === 0;
+    if (w.onTap || (setEnd && w.sets > 1)) { iv.state = 'hold'; iv.el = 0; iv.push = 0; toast(`Ready for ${setEnd ? 'the next set' : 'rep ' + (iv.rep + 1)} · go when it is safe`, 'ok'); }
+    else ivNextRep(0);
+  }
+}
+function ivNextRep(head) {
+  iv.rep++; iv.state = 'work'; iv.el = head || 0; iv.dur = P_().work; iv.sum = iv.n = 0; iv.still = iv.push = 0;
+  const w = P_(); if (w.work >= 60 || (iv.rep - 1) % w.reps === 0) toast(`Go · rep ${iv.rep} · ${w.lo}–${w.hi} W`, 'ok');
+}
+function ivRouteTick(t, p, v) {
+  const w = P_(), r = match.route, s = match.s;
+  if (iv.state === 'armed') {
+    const nx = r ? ivNext(r, s) : null;
+    if (nx) {
+      if (s >= nx.sec.s0) ivStartBlock(t, nx, false);
+      else if (nx.sec.s0 - s < 300 && iv.warned !== nx.k) { iv.warned = nx.k; toast(`Block in ${Math.max(50, Math.round((nx.sec.s0 - s) / 50) * 50)} m · ${nx.sec.name} · ${w.lo}–${w.hi} W`, 'ok'); }
+    }
+    return;
+  }
+  const b = iv.cur; if (!b) { iv.state = 'armed'; return; }
+  // a ticked stretch that begins while a free block runs joins it, and ends it at its own end
+  if (b.k == null && r && s != null) { const x = ivPlan(r).find(x => !ivDone(x.k) && s >= x.sec.s0 && s < x.sec.s1); if (x) { b.k = x.k; b.name = x.sec.name; b.s1 = x.sec.s1; } }
+  const p10 = avg(w.smooth || 10);
+  if (v < 1.5) b.stopped++;
+  else {
+    b.el++; if (s != null) b.sNow = s;
+    if (p != null) { b.sum += p; b.n++; b.pw.push(p); }
+    if (p10 != null && p10 >= w.lo - w.slack) { b.on++; iv.onSec++; }
+    if (p10 != null && p10 >= w.lo && p10 <= w.hi) b.inb++;
+  }
+  if (!iv.goalHit && iv.onSec >= w.goal) { iv.goalHit = true; toast(`Goal reached · ${fmtT(iv.onSec)} at threshold · well done`, 'ok'); }
+  // a ticked stretch you did not ride hard (traffic, an easy day) drops out quietly after 45 s
+  if (!b.manual && b.el >= 45 && b.n && b.sum / b.n < w.lo - 80) { iv.onSec -= b.on; ivEndBlock(t, true, true); toast(`${b.name} skipped · easy riding`); return; }
+  if (b.s1 != null && s != null && s >= b.s1) ivEndBlock(t);
+}
+function ivStartBlock(t, x, manual) {
+  const w = P_();
+  iv.cur = { no: iv.blocks.filter(b => !b.skipped).length + 1, k: x ? x.k : null, name: x ? x.sec.name : 'Free block', s0: match.s, sNow: match.s, s1: x ? x.sec.s1 : null,
+    manual: !!manual, tStart: t, el: 0, stopped: 0, sum: 0, n: 0, on: 0, inb: 0, pw: [] };
+  iv.state = 'work'; iv.confirm = 0;
+  toast(`Go · block ${iv.cur.no}${x ? ' · ' + x.sec.name : ''} · ${w.lo}–${w.hi} W`, 'ok');
+}
+function ivEndBlock(t, quiet, skipped) {
+  const b = iv.cur; if (!b) return; iv.cur = null; iv.state = 'armed'; iv.confirm = 0;
+  b.avg = b.n ? Math.round(b.sum / b.n) : null;
+  const h = Math.floor(b.pw.length / 2), a1 = avgArr(b.pw.slice(0, h)), a2 = avgArr(b.pw.slice(h));
+  b.h1 = Math.round(a1); b.h2 = Math.round(a2);
+  b.pace = b.pw.length < 90 ? null : a2 < a1 * 0.97 ? 'faded' : a2 > a1 * 1.03 ? 'built' : 'even';
+  b.pw = null; b.skipped = !!skipped || b.el < 20;
+  if (b.skipped && b.el < 20) iv.onSec -= b.on;
+  iv.blocks.push(b);
+  if (quiet || b.skipped) return;
+  const w = P_(), q = b.avg < w.lo - 5 ? '' : b.avg > w.hi + 5 ? 'err' : 'ok';
+  toast(`Block ${b.no} · ${fmtT(b.el)} · ${b.avg} W${b.pace === 'faded' ? ` · faded ${b.h1}→${b.h2}, start calmer` : b.pace === 'even' ? ' · evenly paced' : b.pace === 'built' ? ' · built up' : ''}`, q);
+}
+function ivTap() {
+  if (iv.state === 'done') { ivReset(); return; }
+  if (!ivOn()) { ivStart(); return; }
+  const t = now();
+  if (isRoute()) {
+    if (iv.state === 'armed') { const r = match.route, s = match.s; const x = r && s != null ? ivPlan(r).find(x => !ivDone(x.k) && s >= x.sec.s0 - 5 && s < x.sec.s1) : null; ivStartBlock(t, x || null, true); }
+    else if (iv.cur) {
+      if (iv.cur.k == null || Date.now() - iv.confirm < 3500) ivEndBlock(t);
+      else { iv.confirm = Date.now(); toast('Tap again to end this block'); }
+    }
+  } else {
+    if (iv.state === 'work') { iv.state = 'paused'; iv.autoP = false; toast('Paused · tap to go on'); }
+    else if (iv.state === 'paused') { iv.state = 'work'; iv.autoP = false; toast('Going on · rep ' + iv.rep, 'ok'); }
+    else if (iv.state === 'rest' || iv.state === 'hold' || iv.state === 'lead') ivNextRep(0);
+  }
+  render(true);
+}
+// the power band that counts right now: the interval target during a block or rep, else the commute band
+function bandNow() { if (ivWork()) { const w = P_(); return { lo: w.lo, hi: w.hi, sm: Math.max(1, Math.min(30, w.smooth || 10)), iv: true }; } return { lo: S.bandLo, hi: S.bandHi, sm: 30, iv: false }; }
+// one estimate of the time left in a route block: distance left over the speed of this block so far
+function blockLeft(b) {
+  const s = match.s; if (!b || b.s1 == null || s == null) return null;
+  const dLeft = Math.max(0, b.s1 - s), ran = b.sNow != null && b.s0 != null ? b.sNow - b.s0 : 0;
+  const vb = b.el > 20 && ran > 100 ? ran / b.el : Math.max(live.v || 0, 8);
+  return { d: dLeft, t: dLeft / vb, f: b.s0 != null && b.s1 > b.s0 ? Math.min(1, Math.max(0, (s - b.s0) / (b.s1 - b.s0))) : 0 };
+}
+const ivCode = () => !iv.key ? '' : iv.state === 'armed' ? 'A' : iv.state === 'work' ? (isRoute() ? 'B' + (iv.cur ? iv.cur.no : '') : 'W' + iv.rep) : iv.state === 'rest' ? 'R' + iv.rep : iv.state === 'hold' ? 'H' : iv.state === 'paused' ? 'P' : iv.state === 'lead' ? 'L' : iv.state === 'done' ? 'D' : '';
 
 /* ---------------- demo player ---------------- */
 async function startDemo(speed, seek = 0) {
-  const data = await (await fetch(qs.get('demofile') === 'pm' ? 'data/demo_pm.json' : 'data/demo.json')).json();
+  const df = qs.get('demofile'), data = await (await fetch(df ? `data/demo_${df.replace(/[^a-z0-9]/g, '')}.json` : 'data/demo.json')).json();
   const sh = +(qs.get('shift') || 0); if (sh) data.location = data.location.map(([a, b]) => [a + sh, b]);
   stopDemo(); match.route = null; match.s = null; match.i = -1;
-  const pm = qs.get('demofile') === 'pm';
+  const pm = !!df && df !== 'am';
   demo = { data, i: 0, speed, t: Date.UTC(2026, 11, 4, pm ? 16 : 5, pm ? 5 : 32), v: 0, timer: null, wx: DEMO_WX[pm ? 'PM' : 'AM'] };
   $('demo-badge').hidden = false; set('demo-badge', 'DEMO ' + speed + '×');
   live.p = live.hr = live.cad = null;
@@ -427,7 +577,7 @@ stage.addEventListener('pointerup', e => {
     const i = ORDER.indexOf(screen); show(ORDER[(i + (dx < 0 ? 1 : ORDER.length - 1)) % ORDER.length]); return;
   }
   if (!p.moved) {
-    if (screen === 'scr-int' && (iv.state === 'idle' || iv.state === 'done')) ivStart();
+    if (screen === 'scr-int') ivTap();
     else if (p.el.closest('.lapcard,.lapmini')) manualLap();
   }
 });
@@ -469,9 +619,9 @@ let lastRender = 0;
 function avg(n) { if (!buf.length) return null; const a = buf.slice(-n); return Math.round(a.reduce((x, y) => x + y, 0) / a.length); }
 if (S.hrGreen == null) S.hrGreen = 150; if (S.hrRed == null) S.hrRed = 157; if (S.overW == null) S.overW = 25;
 // 5-s bar: scale from 80 W under the band to 80 W over it
-function barUI(pre, p5, p30) {
+function barUI(pre, p5, p30, lo = S.bandLo, hi = S.bandHi) {
   // piecewise scale so the band always sits in the middle fifth: 80 W under -> 0-40 %, band -> 40-60 %, amber zone -> 60-78 %, up to 80 W over -> 78-100 %
-  const lo = S.bandLo, hi = S.bandHi, min = lo - 80, max = hi + 80, ho = hi + S.overW;
+  const min = lo - 80, max = hi + 80, ho = hi + S.overW;
   const X = w => { const k = [[min, 0], [lo, 40], [hi, 60], [ho, 78], [max, 100]]; if (w <= min) return 0; if (w >= max) return 100;
     for (let i = 1; i < k.length; i++) if (w <= k[i][0]) { const [a, xa] = k[i - 1], [b, xb] = k[i]; return xa + (w - a) / Math.max(1, b - a) * (xb - xa); } return 100; };
   const z = $(pre + '-trk').children;
@@ -485,7 +635,7 @@ function barUI(pre, p5, p30) {
 // heart rate as a guardrail on easy riding: green below hrGreen, amber up to hrRed, red above; neutral during a set
 function hrColor(id, hr) {
   const el = $(id); if (!el) return;
-  const set_ = iv.state === 'work' || iv.state === 'rest' || iv.state === 'lead';
+  const set_ = ivOn() && iv.state !== 'armed';
   el.style.color = hr == null || set_ ? 'var(--hr)' : hr < S.hrGreen ? 'var(--green)' : hr <= S.hrRed ? 'var(--amber)' : 'var(--rose)';
 }
 function bandUI(id, tk, p, lo, hi) {
@@ -508,6 +658,166 @@ function pill(el, d, words) {
   el.className = 'pill ' + (a < 1 ? 'neutral' : ahead ? 'good' : 'bad');
   set(el, words ? (a < 1 ? 'level' : fmtT(a) + (ahead ? ' ahead' : ' behind')) : (a < 1 ? '±0:00' : fmtD(d)));
 }
+/* ---------------- interval display helpers ---------------- */
+const shortSec = n => n === 'Free block' ? 'Free' : n.replace('Albertkanaal push ', 'Alb ').replace('Netekanaal push', 'Nete').replace('Haven push', 'Haven').replace(/ push$/, '');
+const qCls = (a, w) => a == null ? '' : a < w.lo - 5 ? 'lo' : a > w.hi + 5 ? 'hi' : 'on';
+function ivMode() {                                       // one line for the strip on the commute screen
+  if (!ivOn()) return '';
+  const w = P_();
+  if (isRoute()) {
+    if (iv.cur) { const L = blockLeft(iv.cur); return `Block ${iv.cur.no}` + (L ? ` · ${fmtT(L.t)} left` : ' · free'); }
+    const nx = ivNext(match.route, match.s); return nx ? `${w.name} · next block in ${km(nx.sec.s0 - match.s)} km` : `${w.name} on`;
+  }
+  return `${w.name} · rep ${Math.max(1, iv.rep)}/${ivTotal()}${iv.state === 'paused' ? ' · paused' : iv.state === 'hold' ? ' · ready' : iv.state === 'rest' ? ' · recover' : ''}`;
+}
+function ivLapCard(pre, B) {                              // the lap card shows the block or rep while one runs
+  if (!ivWork() && iv.state !== 'paused') return false;
+  const w = P_(), route = isRoute(), b = iv.cur;
+  if (route && !b) return false;
+  const a = route ? (b.n ? Math.round(b.sum / b.n) : null) : (iv.n ? Math.round(iv.sum / iv.n) : null);
+  const L = route ? blockLeft(b) : null;
+  if (pre === 'm') {
+    set('m-lapno', route ? `Block ${b.no} · ${w.name}` : `Rep ${iv.rep} of ${ivTotal()} · ${w.name}`);
+    set('m-lapnm', route ? b.name : `${w.lo}–${w.hi} W`);
+    set('m-lapleft', route ? (L ? km(L.d) + ' km to go' : 'free block') : iv.state === 'paused' ? 'paused' : 'time left');
+    set('m-lapt', route ? fmtT(b.el) : fmtT(Math.max(0, iv.dur - iv.el)));
+    const pl = $('m-lapd'); if (route && L) { pl.hidden = false; pl.className = 'pill neutral'; set(pl, fmtT(L.t) + ' left'); } else pl.hidden = true;
+    set('m-lapw', a == null ? '–' : a); bandUI('m-lapw', null, a, w.lo - 5, w.hi + 5); set('m-lapl1', route ? 'Block time' : 'Time left'); set('m-lapl2', route ? 'Block avg' : 'Rep avg');
+  } else {
+    set('p-lapno', route ? `Block ${b.no}` : `Rep ${iv.rep}/${ivTotal()}`); set('p-lapnm', route ? b.name : w.name);
+    if (route && L) { set('p-lapt', fmtT(L.t)); set('p-laptl', 'left · ' + km(L.d) + ' km'); }
+    else { set('p-lapt', route ? fmtT(b.el) : fmtT(Math.max(0, iv.dur - iv.el))); set('p-laptl', route ? 'block time' : 'left'); }
+    set('p-lapw', a == null ? '–' : a); bandUI('p-lapw', null, a, w.lo - 5, w.hi + 5); $('p-lapd').hidden = true;
+  }
+  return true;
+}
+let ivTrackKey = '';
+function ivFooter(t) {                                    // route bar: ticked blocks on the route, done ones coloured; timed sets keep the clear-stretch bar
+  const tr = $('i-track'), r = match.route, s = match.s, w = ivOn() || iv.state === 'done' ? P_() : WK();
+  if (w.type === 'route' && r) {
+    const plan = ivPlan(r, w), passed = x => s != null && s >= x.sec.s1 - 200;
+    const key = r.dir + '|' + plan.map(x => x.k + (passed(x) ? 'p' : '')).join(',') + '|' + iv.blocks.length + (iv.cur ? 'c' : '');
+    if (key !== ivTrackKey) {
+      ivTrackKey = key; tr.innerHTML = '';
+      const add = (cls, a, b) => { const i = document.createElement('i'); i.className = cls; i.style.left = (a / r.total * 100) + '%'; if (b != null) i.style.width = Math.max(0.4, (b - a) / r.total * 100) + '%'; tr.appendChild(i); return i; };
+      add('seg', 0, r.total);
+      for (const x of plan) if (!ivDone(x.k)) add(passed(x) ? 'db skip' : 'pb', x.sec.s0, x.sec.s1);
+      for (const b of iv.blocks) if (b.s0 != null && b.sNow != null) add('db ' + (b.skipped ? 'skip' : qCls(b.avg, w)), b.s0, Math.max(b.sNow, b.s0 + 50));
+      tr._cb = iv.cur ? add('cb', iv.cur.s0 || 0, iv.cur.s0 || 0) : null;
+      tr._pos = add('pos', 0);
+    }
+    if (tr._cb && iv.cur && iv.cur.s0 != null && s != null) tr._cb.style.width = Math.max(0, (s - iv.cur.s0) / r.total * 100) + '%';
+    if (tr._pos) { tr._pos.hidden = s == null; if (s != null) tr._pos.style.left = (s / r.total * 100) + '%'; }
+    set('i-sec', s != null ? r.sections[r.sectionAt(s)].name : 'Off route');
+    const nx = ivNext(r, s);
+    set('i-clr', !ivOn() ? `${plan.length} block${plan.length === 1 ? '' : 's'} ticked on this route` : iv.cur ? (blockLeft(iv.cur) ? km(blockLeft(iv.cur).d) + ' km to go' : 'free block') : nx && s != null ? (nx.sec.s0 - s > 50 ? `next block in ${km(nx.sec.s0 - s)} km` : 'block starts now') : s != null ? `${r.to} in ${km(r.total - s)} km` : '');
+    return;
+  }
+  if (ivTrackKey !== 'timed') { ivTrackKey = 'timed'; tr.innerHTML = '<i class="clear" id="i-clear"></i>'; }
+  if (r && s != null) {
+    const clr = r.clearAhead(s), sp = nextStop(r, s, 600);
+    set('i-sec', r.sections[r.sectionAt(s)].name);
+    set('i-clr', sp && sp.s - s < 500 ? `${sp.label.split(' ·')[0].toLowerCase()} in ${Math.round((sp.s - s) / 50) * 50} m` : clr > 150 ? `clear stretch · ${km(clr)} km` : 'bend ahead');
+    $('i-clear').style.width = Math.min(100, clr / 3000 * 100) + '%'; $('i-clear').style.background = clr > 600 && !(sp && sp.s - s < 500) ? 'var(--route)' : 'var(--amber)';
+  } else { set('i-sec', gpsSeen ? 'Off route' : '–'); set('i-clr', ''); $('i-clear').style.width = '0%'; }
+}
+let presetsKey = '';
+function renderPresets() {
+  const el = $('i-presets'), r = match.route;
+  const desc = k => { const w = S.wks[k];
+    if (w.type === 'route') { const n = ivPlan(r, w).length; return `${w.lo}–${w.hi} W · goal ${fmtT(w.goal)}${r ? ` · ${n} block${n === 1 ? '' : 's'}` : ' · route blocks'}`; }
+    return `${w.sets > 1 ? w.sets + ' × ' : ''}${w.reps} × ${w.work < 60 ? w.work + ' s' : fmtT(w.work)} · ${w.lo}–${w.hi} W · rest ${w.rest < 60 ? w.rest + ' s' : fmtT(w.rest)}`; };
+  const key = S.wks.sel + '|' + PKEYS.map(desc).join('|');
+  if (key === presetsKey) return; presetsKey = key;
+  el.innerHTML = PKEYS.map(k => `<button class="preset${S.wks.sel === k ? ' sel' : ''}" data-pk="${k}"><span class="pi"></span><span class="pt"><b>${S.wks[k].name}</b><span>${desc(k)}</span></span></button>`).join('');
+  el.querySelectorAll('[data-pk]').forEach(b => b.addEventListener('click', () => { S.wks.sel = b.dataset.pk; saveS(); presetsKey = ''; ivTrackKey = ''; render(true); }));
+}
+function renderInt(t, L, cadTxt, hrTxt, vk) {
+  const on = ivOn(), done = iv.state === 'done', w = on || done ? P_() : WK(), route = w.type === 'route', r = match.route, s = match.s;
+  set('i-clock', clock());
+  set('i-name', route ? `${w.name} · ${w.lo}–${w.hi} W` : `${w.name} · ${w.sets > 1 ? w.sets + ' × ' : ''}${w.reps} × ${w.work < 60 ? w.work + ' s' : fmtT(w.work)}`);
+  // goal pill (route sessions)
+  const gp = $('i-goal');
+  if (route && (on || done)) { gp.hidden = false; gp.classList.toggle('hit', iv.onSec >= w.goal); gp.style.setProperty('--f', Math.min(100, iv.onSec / w.goal * 100) + '%'); set('i-goalt', `${fmtT(iv.onSec)} / ${fmtT(w.goal)}`); }
+  else gp.hidden = true;
+  // block / rep chips
+  const bl = $('i-blocks'); let chips = [], tail = '';
+  if (route) {
+    const items = [];                                    // in route order: ridden blocks, the one running, ticked ones ahead (passed ones struck out)
+    for (const b of iv.blocks) items.push([b.s0 ?? 0, b.skipped ? 'skip' : qCls(b.avg, w) || 'done', b.skipped ? shortSec(b.name) : b.avg]);
+    if (iv.cur) items.push([iv.cur.s0 ?? 0, 'now', iv.cur.n ? Math.round(iv.cur.sum / iv.cur.n) : '…']);
+    for (const x of ivPlan(r, w)) if (!ivDone(x.k)) items.push([x.sec.s0, s != null && s >= x.sec.s1 - 200 ? 'skip' : 'fut', shortSec(x.sec.name)]);
+    chips = items.sort((a, b) => a[0] - b[0]).map(x => [x[1], x[2]]);
+    if (chips.length > 8) chips = chips.slice(chips.length - 8);
+  } else {
+    const tot = w.reps * (w.sets || 1);
+    if (tot <= 8) { for (let i = 0; i < tot; i++) chips.push(i < iv.avgs.length ? [qCls(iv.avgs[i], w) || 'done', iv.avgs[i]] : on && i === iv.rep - 1 && iv.state === 'work' ? ['now', iv.n ? Math.round(iv.sum / iv.n) : '…'] : ['fut', '']); }
+    tail = on ? `Rep ${Math.max(1, iv.rep)} of ${tot}${w.sets > 1 ? ' · set ' + Math.max(1, Math.ceil(iv.rep / w.reps)) + '/' + w.sets : ''}` : done ? 'Done' : '';
+  }
+  const ck = chips.map(c => c.join(':')).join(',') + tail;
+  if (bl._k !== ck) { bl._k = ck; bl.innerHTML = chips.map(([c, x]) => `<i class="${c}">${x}</i>`).join('') + (tail ? `<b>${tail}</b>` : ''); }
+  // left card
+  const tc = $('i-tcard'); const mode = !on && !done ? 'pick' : done ? 'done' : iv.state;
+  tc.className = 'card tcard ' + (mode === 'rest' ? 'rest' : mode === 'hold' ? 'hold' : mode === 'paused' ? 'paused' : mode === 'pick' ? 'pick' : mode === 'done' ? 'done' : '');
+  $('i-presets').hidden = mode !== 'pick';
+  const tag = $('i-tag'), sub = $('i-sub'); let hd = '', cd = '', cdu = '', sb = '', tg = '', tgc = '', prog = 0, warn = false;
+  if (mode === 'pick') { renderPresets(); hd = 'Pick a session · then tap the power side'; }
+  else if (mode === 'done') {
+    const st = ivStats(); hd = 'Session done';
+    if (route) { cd = fmtT(st.on); cdu = 'at threshold'; sb = `${st.n} block${st.n === 1 ? '' : 's'} · ${st.avg ?? '–'} W · ${st.inb ?? '–'} % in band · tap for a new one`; }
+    else { cd = st.avg ?? '–'; cdu = 'W avg'; sb = `${st.n} reps · ${iv.avgs.join(' · ')} · tap for a new one`; }
+    prog = 100; tg = 'done'; tgc = 'green';
+  } else if (route) {
+    const b = iv.cur;
+    if (b) {
+      const Lb = blockLeft(b);
+      hd = `<b>Block ${b.no}</b> · ${b.name}`;
+      if (Lb) { cd = fmtT(Lb.t); tg = 'time left'; prog = Lb.f * 100; sb = `${km(Lb.d)} km to go · ${fmtT(b.el)} in`; }
+      else { cd = fmtT(b.el); tg = 'free block'; prog = 0; sb = 'Tap to end the block'; }
+      tgc = 'amber';
+      if (Date.now() - iv.confirm < 3500) { sb = 'Tap again to end this block'; warn = true; }
+      else if (v_(t) < 1.5) { sb = 'Stopped · the clock waits for you'; warn = true; }
+    } else {
+      const nx = ivNext(r, s);
+      if (nx) { const d = Math.max(0, nx.sec.s0 - s); hd = `Next · <b>${nx.sec.name}</b>`; cd = (d / 1000).toFixed(d < 9950 ? 1 : 0); cdu = 'km';
+        sb = `${km(nx.sec.s1 - nx.sec.s0)} km block · easy ~${w.restW} W · tap = go now`; tg = 'recover'; tgc = 'cyan'; prog = 0; }
+      else { hd = r && s != null ? 'No more ticked blocks on this route' : 'Off the route'; cd = 'Tap'; cdu = 'for a block'; sb = 'Starts a free block here · tap again to end it'; tg = 'free'; }
+      tc.classList.add('rest');
+    }
+  } else {
+    const left = Math.max(0, iv.dur - iv.el), tot = ivTotal();
+    if (iv.state === 'lead') { hd = 'Get ready'; cd = fmtT(left); prog = iv.el / iv.dur * 100; sb = `${w.work < 60 ? w.work + ' s' : fmtT(w.work)} at ${w.lo}–${w.hi} W · tap to go now`; tg = 'starting'; tgc = 'amber'; }
+    else if (iv.state === 'work') { hd = `<b>Rep ${iv.rep}</b> of ${tot} · time left`; cd = fmtT(left); prog = iv.el / iv.dur * 100; sb = iv.rep < tot ? `Then ${iv.rep % w.reps === 0 ? fmtT(w.setRest) + ' set break' : (w.rest < 60 ? w.rest + ' s' : fmtT(w.rest)) + ' easy'} · tap to pause` : 'Last rep · empty the tank'; tg = 'work'; tgc = 'amber'; }
+    else if (iv.state === 'paused') { hd = `Paused · rep ${iv.rep}`; cd = fmtT(left); prog = iv.el / iv.dur * 100; sb = iv.autoP ? 'Goes on by itself when you roll and push' : 'Tap to go on'; tg = 'paused'; tgc = 'amber'; warn = true; }
+    else if (iv.state === 'rest') { hd = `Recover · rep ${iv.rep + 1} next`; cd = fmtT(left); prog = iv.el / iv.dur * 100; sb = `Easy ~${w.restW} W · ${w.onTap ? 'then the HUD waits for you' : 'tap to go now'}`; tg = 'recover'; tgc = 'cyan'; }
+    else if (iv.state === 'hold') { hd = `Ready for rep ${iv.rep + 1}`; cd = 'Go'; cdu = 'when safe'; prog = 100; sb = `Starts when you push or tap · resting ${fmtT(iv.el + (iv.dur || 0))}`; tg = 'your call'; tgc = 'green'; }
+  }
+  const hdEl = $('i-hd'); if (hdEl._h !== hd) { hdEl._h = hd; hdEl.innerHTML = hd; }
+  set('i-cd', cd); set('i-cdu', cdu); set(sub, sb); sub.className = 'sub' + (warn ? ' warn' : '');
+  tag.hidden = !tg; set(tag, tg); tag.className = 'tag ' + tgc; $('i-prog').style.width = prog + '%';
+  $('i-cd').style.color = mode === 'rest' || (route && on && !iv.cur) ? 'var(--cyan)' : mode === 'lead' ? 'var(--amber)' : mode === 'done' ? 'var(--green)' : '';
+  // power card
+  const work = ivWork(), sm = Math.max(1, Math.min(30, w.smooth || 10)), pI = avg(sm);
+  set('i-pwl', `Power · ${sm} s`); set('i-pw', pI == null ? '–' : pI);
+  const rest = on && !work && iv.state !== 'lead';
+  const st = bandUI('i-pw', null, work ? pI : null, w.lo, w.hi);
+  barUI('i', avg(Math.min(5, sm)), pI, rest ? w.restW - 20 : w.lo, rest ? w.restW + 20 : w.hi);
+  const be = $('i-band');
+  if (work) { set(be, (pI == null ? 'Target' : st === 's-on' ? 'On target' : st === 's-low' ? 'Below' : pI > w.hi + 10 ? 'Above · ease off' : 'Above') + ' · ' + w.lo + '–' + w.hi); be.className = 'band ' + (pI == null ? 'ivon' : st); be.style.color = ''; }
+  else { set(be, rest ? `Easy ~${w.restW}` : `Target ${w.lo}–${w.hi}`); be.className = 'band'; be.style.color = rest ? 'var(--cyan)' : 'var(--amber)'; }
+  $('i-start').hidden = on || done;
+  // bottom: block / rep average
+  let lapl = 'Lap avg', lapw = L ? L.avgW : null, lo = S.bandLo, hi = S.bandHi;
+  if (route && iv.cur) { lapl = 'Block avg'; lapw = iv.cur.n ? Math.round(iv.cur.sum / iv.cur.n) : null; lo = w.lo; hi = w.hi; }
+  else if (route && (on || done) && iv.blocks.length) { const lb = [...iv.blocks].reverse().find(b => !b.skipped); if (lb) { lapl = 'Last block'; lapw = lb.avg; lo = w.lo; hi = w.hi; } }
+  else if (!route && (work || iv.state === 'paused')) { lapl = 'Rep avg'; lapw = iv.n ? Math.round(iv.sum / iv.n) : null; lo = w.lo; hi = w.hi; }
+  else if (!route && iv.avgs.length) { lapl = 'Last rep'; lapw = iv.avgs[iv.avgs.length - 1]; lo = w.lo; hi = w.hi; }
+  const tol = lo === S.bandLo ? 0 : 5;                  // block and rep averages count as on target within 5 W, like the chips
+  set('i-lapl', lapl); set('i-lapw', lapw == null ? '–' : lapw); bandUI('i-lapw', null, lapw, lo - tol, hi + tol);
+  set('i-cad', cadTxt); set('i-hr', hrTxt); set('i-v', vk);
+  ivFooter(t);
+}
+const v_ = () => live.v || 0;
 function render(force) {
   const t = now(); const real = performance.now();
   if (!force && real - lastRender < 240) return; lastRender = real;
@@ -521,12 +831,14 @@ function render(force) {
 
   if (screen === 'scr-main') {
     set('m-clock', clock()); set('m-ride', rideTime == null ? 'Ready · starts when you roll' : 'Ride ' + fmtT(rideTime));
-    set('m-mode', iv.state === 'work' || iv.state === 'rest' ? `Intervals ${iv.rep}/${S.wk.reps}` : '');
+    set('m-mode', ivMode()); $('m-mode').className = ivWork() ? 'ivm on' : ivOn() ? 'ivm' : '';
     if (r && recD != null) { set('m-rec-lbl', 'vs record ' + fmtT(r.record.time)); pill('m-rec', recD, true); } else { set('m-rec-lbl', r ? r.label + ' · record ' + fmtT(r.record.time) : ''); $('m-rec').hidden = true; }
-    set('m-pw', p30 == null ? '–' : p30); const st = bandUI('m-pw', null, p30, S.bandLo, S.bandHi); barUI('m', avg(5), p30);
-    const bandEl = $('m-band'); set(bandEl, (p30 == null ? 'Target' : st === 's-on' ? 'On target' : st === 's-low' ? 'Below' : 'Above') + ' · ' + S.bandLo + '–' + S.bandHi);
-    bandEl.className = 'band ' + (p30 == null ? '' : st);
-    if (L) {
+    const B = bandNow(), pB = avg(B.sm); set('m-pwl', (B.iv ? 'Interval power · ' : 'Power · ') + B.sm + ' s');
+    set('m-pw', pB == null ? '–' : pB); const st = bandUI('m-pw', null, pB, B.lo, B.hi); barUI('m', avg(5), pB, B.lo, B.hi);
+    const bandEl = $('m-band'); set(bandEl, (pB == null ? 'Target' : st === 's-on' ? 'On target' : st === 's-low' ? 'Below' : 'Above') + ' · ' + B.lo + '–' + B.hi);
+    bandEl.className = 'band ' + (pB == null ? '' : st);
+    if (ivLapCard('m', B)) {}
+    else if ((set('m-lapl1', 'Lap time'), set('m-lapl2', 'Lap avg'), L)) {
       const lp = L.lap; set('m-lapno', lp.k != null ? `Lap ${lp.k + 1} of ${r.sections.length}` : 'Lap ' + lp.no);
       set('m-lapnm', lp.name); set('m-lapleft', L.left != null ? km(L.left) + ' km to go' : km(ride.dist - lp.distStart) + ' km');
       set('m-lapt', fmtT(L.el)); pill('m-lapd', L.delta); set('m-lapw', L.avgW == null ? '–' : L.avgW); bandUI('m-lapw', null, L.lap.kind === 'easy' ? null : L.avgW, S.bandLo, S.bandHi);
@@ -547,9 +859,12 @@ function render(force) {
     } else { set('m-to', ride && ride.started ? 'Free ride · ' + km(ride.dist) + ' km' : (gpsSeen ? 'Off route' : 'Waiting for GPS')); $('m-track').style.opacity = r ? .5 : .25; set('m-from', r ? r.from : ''); }
   }
   if (screen === 'scr-map') {
-    set('p-pw', p30 == null ? '–' : p30); const st = bandUI('p-pw', null, p30, S.bandLo, S.bandHi); barUI('p', avg(5), p30);
-    const be = $('p-band'); set(be, S.bandLo + '–' + S.bandHi); be.className = 'band s-on';
-    if (L) { const lp = L.lap; set('p-lapno', 'Lap ' + (lp.k != null ? lp.k + 1 : lp.no)); set('p-lapnm', lp.name); set('p-lapt', fmtT(L.el)); set('p-lapw', L.avgW == null ? '–' : L.avgW); bandUI('p-lapw', null, lp.kind === 'easy' ? null : L.avgW, S.bandLo, S.bandHi);
+    const B = bandNow(), pB = avg(B.sm); set('p-pwl', (B.iv ? 'Interval · ' : 'Power · ') + B.sm + ' s');
+    set('p-pw', pB == null ? '–' : pB); const st = bandUI('p-pw', null, pB, B.lo, B.hi); barUI('p', avg(5), pB, B.lo, B.hi);
+    const be = $('p-band'); set(be, B.lo + '–' + B.hi); be.className = 'band ' + (B.iv ? 'ivb' : 's-on');
+    set('p-laptl', 'lap time');
+    if (ivLapCard('p', B)) {}
+    else if (L) { const lp = L.lap; set('p-lapno', 'Lap ' + (lp.k != null ? lp.k + 1 : lp.no)); set('p-lapnm', lp.name); set('p-lapt', fmtT(L.el)); set('p-lapw', L.avgW == null ? '–' : L.avgW); bandUI('p-lapw', null, lp.kind === 'easy' ? null : L.avgW, S.bandLo, S.bandHi);
       $('p-lapd').hidden = true; }   // map screen: no best-lap comparison, ride the power
     else { set('p-lapno', 'Lap 1'); set('p-lapnm', r && s != null ? r.sections[r.sectionAt(s)].name : 'Waiting'); set('p-lapt', '0:00'); set('p-lapw', '–'); $('p-lapd').hidden = true; }
     set('p-v', vk); set('p-cad', cadTxt); set('p-hr', hrTxt); hrColor('p-hr', hr);
@@ -584,42 +899,7 @@ function render(force) {
       set('m-lapend', last ? `${r.to} in ${km(r.total - s)} km` : `Lap ends in ${km(r.sections[k].s1 - s)} km`); $('m-lapend').hidden = false;
     } else { chip.hidden = true; $('stopchip').hidden = true; mapState.next = null; mapState.stop = null; $('m-lapend').hidden = !gpsSeen; set('m-lapend', gpsSeen ? 'Off route' : ''); }
   }
-  if (screen === 'scr-int') {
-    set('i-clock', clock());
-    const wk = S.wk; set('i-name', `${wk.name} · ${wk.reps} × ${fmtT(wk.work)}`);
-    // blocks
-    const bl = $('i-blocks'); if (bl.childElementCount !== wk.reps + 1) { bl.innerHTML = ''; for (let i = 0; i < wk.reps; i++) bl.appendChild(document.createElement('i')); bl.appendChild(document.createElement('b')); }
-    const live3 = iv.state === 'work' && iv.n ? Math.round(iv.sum / iv.n) : null;
-    [...bl.children].forEach((c, i) => {
-      if (i === wk.reps) { set(c, iv.state === 'idle' ? 'Ready' : iv.state === 'done' ? 'Done' : `${iv.rep || 1} of ${wk.reps}`); return; }
-      const done = i < iv.avgs.length, cur = iv.state === 'work' && i === iv.rep - 1;
-      c.className = done ? 'done' : cur ? 'now' : ''; set(c, done ? iv.avgs[i] : cur && live3 != null ? live3 : '');
-    });
-    const tc = $('i-tcard'), elapsed = (t - iv.t0) / 1000, left = Math.max(0, iv.dur - elapsed);
-    tc.classList.toggle('rest', iv.state === 'rest');
-    if (iv.state === 'idle' || iv.state === 'done') {
-      set('i-hd', iv.state === 'done' ? 'Set complete' : `${wk.name} · ${wk.reps} × ${fmtT(wk.work)} at ${wk.lo}–${wk.hi} W`);
-      set('i-cd', iv.state === 'done' ? Math.round(iv.avgs.reduce((a, b) => a + b, 0) / Math.max(1, iv.avgs.length)) + ' W' : 'Start'); $('i-cd').style.color = 'var(--amber)';
-      $('i-prog').style.width = iv.state === 'done' ? '100%' : '0%';
-      set('i-sub', iv.state === 'done' ? 'Average of all reps · tap to go again' : `Tap to start · ${fmtT(wk.rest)} easy at ${wk.restW} W between reps`);
-    } else {
-      $('i-cd').style.color = iv.state === 'work' ? '' : iv.state === 'lead' ? 'var(--amber)' : 'var(--cyan)';
-      set('i-hd', iv.state === 'lead' ? 'Get ready' : iv.state === 'work' ? `Lap ${iv.rep} · time left` : `Recover · rep ${iv.rep + 1} next`);
-      set('i-cd', fmtT(left)); $('i-prog').style.width = Math.min(100, elapsed / iv.dur * 100) + '%';
-      set('i-sub', iv.state === 'work' ? (iv.rep < wk.reps ? `Then ${fmtT(wk.rest)} easy at ${wk.restW} W` : 'Last rep · empty the tank') : iv.state === 'rest' ? `Next: ${fmtT(wk.work)} at ${wk.lo}–${wk.hi} W` : `${fmtT(wk.work)} at ${wk.lo}–${wk.hi} W`);
-    }
-    const work = iv.state === 'work'; const lo = work || iv.state === 'idle' || iv.state === 'lead' || iv.state === 'done' ? wk.lo : wk.restW - 20, hi = work || iv.state !== 'rest' ? wk.hi : wk.restW + 20;
-    const ps = Math.max(1, Math.min(30, wk.smooth || 10)), pI = avg(ps); set('i-pwl', `Power · ${ps} s`);
-    set('i-pw', pI == null ? '–' : pI); bandUI('i-pw', null, work ? pI : null, lo, hi);
-    set('i-lapl', work || iv.state === 'idle' || iv.state === 'lead' ? 'Lap avg' : 'Last rep');
-    const be = $('i-band'); set(be, iv.state === 'rest' ? `Easy ~${wk.restW}` : `Target ${wk.lo}–${wk.hi}`); be.className = 'band'; be.style.color = iv.state === 'rest' ? 'var(--cyan)' : 'var(--amber)';
-    const idle = iv.state === 'idle' || iv.state === 'lead';
-    const lapw = work ? (iv.n ? Math.round(iv.sum / iv.n) : null) : idle ? (L ? L.avgW : null) : (iv.avgs.length ? iv.avgs[iv.avgs.length - 1] : null);
-    set('i-lapw', lapw == null ? '–' : lapw); if (idle) bandUI('i-lapw', null, lapw, S.bandLo, S.bandHi); else bandUI('i-lapw', null, lapw, wk.lo, wk.hi);
-    set('i-cad', cadTxt); set('i-hr', hrTxt); set('i-v', vk);
-    if (r && s != null) { const clr = r.clearAhead(s); set('i-sec', r.sections[r.sectionAt(s)].name); set('i-clr', clr > 150 ? `clear stretch · ${km(clr)} km` : 'bend ahead'); $('i-clear').style.width = Math.min(100, clr / 3000 * 100) + '%'; $('i-clear').style.background = clr > 600 ? 'var(--route)' : 'var(--amber)'; }
-    else { set('i-sec', 'Off route'); set('i-clr', ''); $('i-clear').style.width = '0%'; }
-  }
+  if (screen === 'scr-int') renderInt(t, L, cadTxt, hrTxt, vk);
 }
 
 function renderWindBike(t, v) {
@@ -718,13 +998,13 @@ $('menu-close').addEventListener('click', closeMenu);
 document.querySelectorAll('.sheet nav button[data-p]').forEach(b => b.addEventListener('click', () => pane(b.dataset.p)));
 function stepper(label, sub, key, stepv, min, max, fmt = v => v, obj = S) {
   const id = 'st-' + key;
-  return `<div class="field"><div class="fl"><b>${label}</b>${sub}</div><div class="step"><button data-k="${key}" data-d="${-stepv}" data-min="${min}" data-max="${max}" data-o="${obj === S ? 's' : 'w'}">−</button><output id="${id}">${fmt(obj[key])}</output><button data-k="${key}" data-d="${stepv}" data-min="${min}" data-max="${max}" data-o="${obj === S ? 's' : 'w'}">+</button></div></div>`;
+  return `<div class="field"><div class="fl"><b>${label}</b>${sub}</div><div class="step"><button data-k="${key}" data-d="${-stepv}" data-min="${min}" data-max="${max}" data-o="${obj === S ? 's' : PKEYS.find(k => S.wks[k] === obj) || 'w'}">−</button><output id="${id}">${fmt(obj[key])}</output><button data-k="${key}" data-d="${stepv}" data-min="${min}" data-max="${max}" data-o="${obj === S ? 's' : PKEYS.find(k => S.wks[k] === obj) || 'w'}">+</button></div></div>`;
 }
 function bindSteppers(fmts = {}) {
   $('pane').querySelectorAll('.step button').forEach(b => b.addEventListener('click', () => {
-    const o = b.dataset.o === 's' ? S : S.wk, k = b.dataset.k; o[k] = Math.max(+b.dataset.min, Math.min(+b.dataset.max, Math.round((o[k] + +b.dataset.d) * 100) / 100));
+    const o = b.dataset.o === 's' ? S : S.wks[b.dataset.o] || WK(), k = b.dataset.k; o[k] = Math.max(+b.dataset.min, Math.min(+b.dataset.max, Math.round((o[k] + +b.dataset.d) * 100) / 100));
     if (k === 'bandLo' && S.bandHi < S.bandLo) S.bandHi = S.bandLo; if (k === 'bandHi' && S.bandLo > S.bandHi) S.bandLo = S.bandHi;
-    if (k === 'lo' && S.wk.hi < S.wk.lo) S.wk.hi = S.wk.lo; if (k === 'hi' && S.wk.lo > S.wk.hi) S.wk.lo = S.wk.hi;
+    if (o !== S) { if (k === 'lo' && o.hi < o.lo) o.hi = o.lo; if (k === 'hi' && o.lo > o.hi) o.lo = o.hi; presetsKey = ''; ivTrackKey = ''; }
     if (k === 'pFront' || k === 'pRear') S.pAt = Date.now();
     saveS(); pane(menuPane); render(true);
   }));
@@ -758,14 +1038,7 @@ function pane(p) {
       <h2>Laps off the commute</h2><div class="rowset">${stepper('Auto lap', 'km, 0 = off', 'autolapKm', 1, 0, 50)}</div>`;
     bindSteppers();
   }
-  if (p === 'workout') {
-    const w = S.wk, mm = v => fmtT(v);
-    el.innerHTML = `<h2>${w.name} set</h2><div class="rowset">${stepper('Reps', '', 'reps', 1, 1, 20, v => v, w)}${stepper('Work', 'min:s', 'work', 15, 15, 1800, mm, w)}${stepper('Target low', 'watts', 'lo', 5, 50, 900, v => v, w)}${stepper('Target high', 'watts', 'hi', 5, 50, 900, v => v, w)}${stepper('Power average', 'seconds', 'smooth', 5, 5, 30, v => v + ' s', w)}${stepper('Recovery', 'min:s', 'rest', 15, 15, 1800, mm, w)}${stepper('Recovery power', 'watts', 'restW', 10, 0, 400, v => v, w)}</div>
-      <div class="rowset"><button class="btn go" id="w-go">Start the set</button><button class="btn warn" id="w-stop">Stop the set</button></div>`;
-    bindSteppers();
-    $('w-go').addEventListener('click', () => { closeMenu(); if (!ride) newRide(); show('scr-int'); ivStart(); });
-    $('w-stop').addEventListener('click', () => { ivStop(); toast('Set stopped'); });
-  }
+  if (p === 'workout') paneWorkout();
   if (p === 'map') {
     el.innerHTML = `<h2>Offline map for the commute</h2><p class="note">Downloads the map along both commute directions (about ${tilesNeeded()} small tiles) so the map keeps working without mobile data. Map data: OpenFreeMap © OpenMapTiles, data from OpenStreetMap.</p>
       <div class="rowset"><button class="btn" id="dl">Download map</button><div class="field"><div class="fl"><b id="dl-st">${loadJSON('hud.offline', null) ? 'Saved ' + loadJSON('hud.offline', '') : 'Not downloaded yet'}</b><span id="dl-n"></span></div></div></div><div class="meter"><i id="dl-m"></i></div>
@@ -778,9 +1051,33 @@ function pane(p) {
       <h2>Ride</h2><div class="rowset"><button class="btn" id="r-garage">Back to start screen</button><button class="btn warn" id="r-reset">Reset my saved bests</button></div>
       <p class="note">Best laps and records start from your rides of 19 October to 4 December and update by themselves when you beat them. Version ${VERSION}.</p>`;
     el.querySelectorAll('[data-demo]').forEach(b => b.addEventListener('click', () => { S.demoSpeed = +b.dataset.demo; saveS(); closeMenu(); startDemo(S.demoSpeed); }));
-    $('r-garage').addEventListener('click', () => { closeMenu(); stopDemo(); ride = null; ivStop(); show('garage'); });
+    $('r-garage').addEventListener('click', () => { closeMenu(); stopDemo(); ride = null; ivReset(); show('garage'); });
     $('r-reset').addEventListener('click', () => { localStorage.removeItem('hud.bests'); toast('Saved bests cleared · reloads with built-in bests'); setTimeout(() => location.reload(), 1200); });
   }
+}
+function paneWorkout() {
+  const el = $('pane'), k = S.wks.sel, w = WK(), mm = v => fmtT(v), running = ivOn(), sx = v => v < 60 ? v + ' s' : mm(v);
+  const seg = `<div class="rowset seg3">${PKEYS.map(x => `<button class="btn small${x === k ? ' go' : ''}" data-ws="${x}">${S.wks[x].name}</button>`).join('')}</div>`;
+  let body = '';
+  if (w.type === 'route') {
+    const blk = dir => { const r = routes[dir]; if (!r) return ''; const names = (w.blocks || {})[dir] || [];
+      return `<h2>Blocks · ${r.label.toLowerCase()}, ${r.from} → ${r.to}</h2><div class="chips">${r.sections.filter(x => x.kind === 'push').map(x => `<button class="chipb${names.includes(x.name) ? ' on' : ''}" data-bd="${dir}" data-bn="${x.name}"><i></i>${shortSec(x.name)}<small>${km(x.s1 - x.s0)} km</small></button>`).join('')}</div>`; };
+    const est = dir => routes[dir] ? ivPlan(routes[dir], w).reduce((a, x) => a + (x.sec.s1 - x.sec.s0), 0) : 0;
+    body = `<div class="rowset">${stepper('Target low', 'watts', 'lo', 5, 100, 600, v => v, w)}${stepper('Target high', 'watts', 'hi', 5, 100, 600, v => v, w)}${stepper('Goal', 'min:s at threshold', 'goal', 60, 300, 3600, mm, w)}${stepper('Counts from', 'watts under the target', 'slack', 5, 0, 60, v => '−' + v, w)}${stepper('Power average', 'seconds', 'smooth', 1, 1, 30, v => v + ' s', w)}${stepper('Easy between', 'watts', 'restW', 10, 0, 300, v => v, w)}</div>
+      ${blk('AM')}${blk('PM')}
+      <p class="note">Ticked stretches start and end a block by themselves: ${km(est('AM'))} km of blocks in the morning, about ${fmtT(est('AM') / 12.5)} at threshold, and ${km(est('PM'))} km in the evening, about ${fmtT(est('PM') / 13.2)}. A tap on the interval screen starts a free block anywhere, on Kastelweg or early before a canal stretch, and a ticked stretch that begins while it runs joins it. Only seconds within ${w.slack} W of the target count towards the goal, so easing off at a crossing doesn't. A ticked stretch you don't push (traffic, an easy day) drops out after 45 s.</p>`;
+  } else {
+    body = `<div class="rowset">${stepper('Reps', 'per set', 'reps', 1, 1, 30, v => v, w)}${stepper('Sets', '', 'sets', 1, 1, 6, v => v, w)}${stepper('Work', 'min:s', 'work', w.work <= 60 ? 5 : 15, 10, 1800, sx, w)}${stepper('Recovery', 'between reps', 'rest', w.rest <= 60 ? 5 : 15, 5, 1800, sx, w)}${w.sets > 1 ? stepper('Set break', 'min:s', 'setRest', 15, 30, 1800, mm, w) : ''}${stepper('Target low', 'watts', 'lo', 5, 100, 900, v => v, w)}${stepper('Target high', 'watts', 'hi', 5, 100, 900, v => v, w)}${stepper('Power average', 'seconds', 'smooth', 1, 1, 30, v => v + ' s', w)}${stepper('Recovery power', 'watts', 'restW', 10, 0, 400, v => v, w)}</div>
+      <h2>Next rep</h2><div class="rowset"><button class="btn small${!w.onTap ? ' go' : ''}" data-tap="0">On the clock</button><button class="btn small${w.onTap ? ' go' : ''}" data-tap="1">When I'm ready</button></div>
+      <p class="note">"When I'm ready" waits after each recovery until you push (3 s over ${w.lo - 20} W) or tap, so a rep never starts at a crossing. A tap during a rep pauses it; stopping pauses it by itself, and it goes on when you roll and push again.</p>`;
+  }
+  el.innerHTML = `<h2>Session</h2>${seg}<h2>${w.name} · settings</h2>${body}<div class="rowset"><button class="btn go" id="w-go">${running ? 'Running · show it' : 'Start ' + w.name}</button><button class="btn warn" id="w-stop">Stop the session</button></div>`;
+  bindSteppers();
+  el.querySelectorAll('[data-ws]').forEach(b => b.addEventListener('click', () => { if (ivOn()) { toast('Stop the running session first'); return; } S.wks.sel = b.dataset.ws; if (iv.state === 'done') ivReset(); saveS(); presetsKey = ''; ivTrackKey = ''; paneWorkout(); }));
+  el.querySelectorAll('[data-bd]').forEach(b => b.addEventListener('click', () => { w.blocks = w.blocks || {}; const L = w.blocks[b.dataset.bd] = w.blocks[b.dataset.bd] || [], n = b.dataset.bn, i = L.indexOf(n); if (i >= 0) L.splice(i, 1); else L.push(n); saveS(); presetsKey = ''; ivTrackKey = ''; paneWorkout(); }));
+  el.querySelectorAll('[data-tap]').forEach(b => b.addEventListener('click', () => { w.onTap = b.dataset.tap === '1'; saveS(); paneWorkout(); }));
+  $('w-go').addEventListener('click', () => { closeMenu(); if (!ride) newRide(); show('scr-int'); if (!ivOn()) { if (iv.state === 'done') ivReset(); ivStart(); } });
+  $('w-stop').addEventListener('click', () => { if (ivOn()) { ivFinish(); toast('Session stopped'); } else ivReset(); paneWorkout(); });
 }
 function paneBike() {
   const el = $('pane'), bc = ride && ride.bike, w = W(), ex = bc && bc.n >= 90 ? bc.excess : null;
@@ -871,6 +1168,9 @@ function showSummary() {
   const rec = $('s-rec');
   if (ride.full) { rec.hidden = false; rec.className = 'pill ' + (ride.recDelta < 0 ? 'good' : 'bad'); set(rec, ride.newRecord ? `New record · ${fmtT(-ride.recDelta)} faster` : `${fmtT(Math.abs(ride.recDelta))} ${ride.recDelta < 0 ? 'faster' : 'slower'} than record ${fmtT(r.record.time)}`); }
   else rec.hidden = true;
+  const ivp = $('s-iv'), ist = iv.key ? ivStats() : null;
+  if (ist && ist.n) { ivp.hidden = false; set(ivp, isRoute() ? `${P_().name} · ${ist.n} block${ist.n === 1 ? '' : 's'} · ${fmtT(ist.on)} at threshold · ${ist.avg} W · ${ist.inb} % in band` : `${P_().name} · ${ist.n} reps · ${ist.avg} W avg`); }
+  else ivp.hidden = true;
   const dist = r && ride.full ? r.total : ride.dist;
   set('s-dist', (dist / 1000).toFixed(1)); set('s-v', (dist / ride.total * 3.6).toFixed(1));
   set('s-w', ride.pwN ? Math.round(ride.pwSum / ride.pwN) : '–'); set('s-hr', ride.hrN ? Math.round(ride.hrSum / ride.hrN) : '–');
@@ -889,7 +1189,7 @@ function showSummary() {
   const sn = $('s-notes'); sn.hidden = !NOTES.length; set(sn, NOTES.length === 1 ? 'Send 1 note to Claude' : `Send ${NOTES.length} notes to Claude`);
   sm.hidden = false;
 }
-$('s-done').addEventListener('click', () => { $('summary').hidden = true; stopDemo(); ride = null; ivStop(); show('garage'); });
+$('s-done').addEventListener('click', () => { $('summary').hidden = true; stopDemo(); ride = null; ivReset(); show('garage'); });
 
 
 /* ---------------- voice notes ---------------- */
@@ -999,7 +1299,7 @@ function moTake() {   // per-second summary of ~60 samples, then reset
   return out;
 }
 setInterval(() => { if (!(ride && ride.started && !ride.done && REC.id)) moTake(); }, 1000);   // keep windows at 1 s when not recording
-const COLS = ['time_ms', 'elapsed_s', 'lat', 'lon', 'gps_acc_m', 'gps_speed_ms', 'speed_ms', 'speed_src', 'dist_m', 'route_s_m', 'lap', 'power_w', 'cadence_rpm', 'hr_bpm', 'wheel_speed_ms', 'heading_deg', 'wind_ms', 'wind_from_deg', 'headwind_ms', 'acc_x', 'acc_y', 'acc_z', 'grav_x', 'grav_y', 'grav_z', 'vib_rms', 'vib_pp', 'rot_alpha', 'rot_beta', 'rot_gamma', 'motion_hz'];
+const COLS = ['time_ms', 'elapsed_s', 'lat', 'lon', 'gps_acc_m', 'gps_speed_ms', 'speed_ms', 'speed_src', 'dist_m', 'route_s_m', 'lap', 'power_w', 'cadence_rpm', 'hr_bpm', 'wheel_speed_ms', 'heading_deg', 'wind_ms', 'wind_from_deg', 'headwind_ms', 'acc_x', 'acc_y', 'acc_z', 'grav_x', 'grav_y', 'grav_z', 'vib_rms', 'vib_pp', 'rot_alpha', 'rot_beta', 'rot_gamma', 'motion_hz', 'interval'];
 const REC = { id: null, rows: [], chunk: 0, meta: null, q: Promise.resolve(), last: null };
 let dbP = null;
 function db() {
@@ -1026,7 +1326,7 @@ function recRow(t, s, p1) {
   REC.rows.push([t, r1((t - ride.t0) / 1000, 0), g ? r1(g.lat, 6) : null, g ? r1(g.lon, 6) : null, g ? r1(g.acc, 1) : null, g ? r1(live.gv, 2) : null,
     r1(live.v, 2), live.vsrc, r1(ride.dist, 1), s == null ? null : r1(s, 1), ride.laps.length, p1, live.cad, live.hr != null && t - live.hrT < 5000 ? live.hr : null,
     live.wv == null ? null : r1(live.wv, 2), hd == null ? null : r1(hd, 0), wxx ? r1(wxx.ws, 2) : null, wxx ? r1(wxx.wd, 0) : null, wxx && hd != null ? r1(headComp(wxx, hd), 2) : null,
-    mo.ax, mo.ay, mo.az, mo.gx, mo.gy, mo.gz, mo.vib, mo.pp, mo.ra, mo.rb, mo.rg, mo.hz]);
+    mo.ax, mo.ay, mo.az, mo.gx, mo.gy, mo.gz, mo.vib, mo.pp, mo.ra, mo.rb, mo.rg, mo.hz, ivCode()]);
   REC.meta.n++;
   if (REC.rows.length >= 15) recFlush();
 }
@@ -1141,9 +1441,9 @@ async function boot() {
   requestAnimationFrame(loop);
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
   // test hooks: ?demo=10&seek=1800&screen=scr-map
-  if (qs.get('demo')) { await startDemo(+qs.get('demo'), +(qs.get('seek') || 0)); if (qs.get('screen')) show(qs.get('screen')); if (qs.get('iv')) { ivStart(); for (let i = 0; i < +qs.get('iv'); i++) demoStep(true); } render(true); }
+  if (qs.get('demo')) { await startDemo(+qs.get('demo'), +(qs.get('seek') || 0)); if (qs.get('screen')) show(qs.get('screen')); if (qs.get('iv')) { ivStart(qs.get('wk')); for (let i = 0; i < +qs.get('iv') && demo; i++) demoStep(true); } render(true); }
   else startGPS();
   if (qs.get('menu')) { openMenu(); pane(qs.get('menu')); }
-  window.__hud = { ride: () => ride, match, routes, iv: () => iv, live, finishRide, show, demoStep, REC, rideCSV, MO, onPos };
+  window.__hud = { ride: () => ride, match, routes, iv: () => iv, ivTap, ivStart, live, finishRide, show, demoStep, REC, rideCSV, MO, onPos };
 }
 boot();
