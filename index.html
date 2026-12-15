@@ -150,21 +150,68 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
 .mini3 .lbl{font-size:13px}
 
 /* ---------- intervals ---------- */
-.blocks{display:flex;gap:6px;align-items:center}
-.blocks i{width:44px;height:20px;border-radius:5px;background:var(--line);color:var(--bg);font-size:12px;font-weight:700;font-style:normal;display:flex;align-items:center;justify-content:center;font-variant-numeric:tabular-nums}
-.blocks i.done{background:var(--amber)}
-.blocks i.now{background:var(--ink)}
+.blocks{display:flex;gap:5px;align-items:center}
+.blocks i{min-width:42px;height:22px;padding:0 5px;border-radius:6px;background:var(--line);color:var(--dim);font:700 12px var(--txt);font-style:normal;display:flex;align-items:center;justify-content:center;font-variant-numeric:tabular-nums;white-space:nowrap}
+.blocks i.done{background:var(--amber);color:#1c1303}
+.blocks i.on{background:var(--green);color:#052e16}.blocks i.lo{background:var(--blue);color:#06172b}.blocks i.hi{background:var(--rose);color:#2a0a10}
+.blocks i.now{background:var(--ink);color:var(--bg)}
+.blocks i.fut{background:none;border:1.5px dashed #3a454c;color:var(--dim)}
+.blocks i.skip{background:none;border:1.5px solid var(--line2);color:var(--dim2);text-decoration:line-through}
 .blocks b{margin-left:8px}
+.gpill{display:flex;align-items:center;gap:8px;background:#151c20;border-radius:999px;padding:3px 10px 3px 4px;font-size:14px}
+.gpill i{display:block;width:62px;height:12px;border-radius:6px;background:var(--line);position:relative;overflow:hidden}
+.gpill i::after{content:'';position:absolute;left:0;top:0;bottom:0;width:var(--f,0%);background:var(--amber);border-radius:6px;transition:width .6s}
+.gpill.hit i::after{background:var(--green)}
+.gpill b{color:var(--ink);font-weight:600}
 .g-int{flex:1;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);gap:14px;min-height:0}
-.tcard{padding:14px 20px 16px;display:flex;flex-direction:column;justify-content:space-between}
-.tcard .hd{font-size:15px;color:var(--dim);font-weight:500}
-.tcard .num.cd{font-size:136px;line-height:.9;letter-spacing:-.02em}
+.tcard{padding:14px 20px 16px;display:flex;flex-direction:column;justify-content:space-between;position:relative}
+.tcard .thd{display:flex;justify-content:space-between;align-items:center;gap:10px;min-width:0}
+.tcard .hd{font-size:15px;color:var(--dim);font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.tcard .hd b{color:var(--ink);font-weight:600}
+.tcard .tag{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;padding:3px 8px;border-radius:6px;background:#151c20;color:var(--dim);white-space:nowrap}
+.tcard .tag.amber{background:var(--amber-bg);color:var(--amber)}.tcard .tag.cyan{background:#0f2533;color:var(--cyan)}.tcard .tag.green{background:var(--green-bg);color:var(--green)}
+.tcard .tmid{display:flex;align-items:baseline;gap:8px;min-width:0}
+.tcard .num.cd{font-size:128px;line-height:.9;letter-spacing:-.02em;transition:color .3s}
+.tcard .cdu{font-size:34px}
+.tcard .tfoot{display:flex;flex-direction:column;gap:6px}
 .tcard .prog{height:10px;border-radius:5px;background:var(--line);overflow:hidden}
 .tcard .prog i{display:block;height:100%;width:0;background:var(--amber);border-radius:5px;transition:width .9s linear}
 .tcard.rest .prog i{background:var(--cyan)}
-.tcard .sub{font-size:14px;color:var(--dim)}
-#scr-int .pcard .big .num{font-size:146px;line-height:.88}
-#scr-int .pcard .big .unit{font-size:38px}
+.tcard.hold .num.cd{color:var(--green);animation:pulse 1.4s ease-in-out infinite}
+.tcard.paused .num.cd{color:var(--amber)}
+.tcard.done .prog i{background:var(--green)}
+.tcard .sub{font-size:14px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tcard .sub.warn{color:var(--amber);font-weight:600}
+.tcard.pick .tmid,.tcard.pick .tfoot{display:none}
+.presets{display:flex;flex-direction:column;gap:8px;flex:1;margin-top:10px;min-height:0}
+.preset{appearance:none;flex:1;border:1.5px solid var(--line2);background:#0b0f11;border-radius:14px;color:var(--ink);text-align:left;padding:0 14px;display:flex;align-items:center;gap:12px;cursor:pointer;min-height:0}
+.preset .pi{width:20px;height:20px;border-radius:50%;border:2px solid var(--line2);flex:none;position:relative}
+.preset .pt{display:flex;flex-direction:column;gap:2px;min-width:0}
+.preset .pt b{font:700 19px var(--txt);line-height:1.1}
+.preset .pt span{font-size:12.5px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.preset.sel{border-color:var(--amber);background:#15110a}
+.preset.sel .pi{border-color:var(--amber)}.preset.sel .pi::after{content:'';position:absolute;inset:3px;border-radius:50%;background:var(--amber)}
+#scr-int .pcard .big{position:relative}
+#scr-int .pcard .big .num{font-size:132px;line-height:.88}
+#scr-int .pcard .big .unit{font-size:36px}
+#scr-int .pcard .band.ivon{color:var(--amber)}
+.istart{position:absolute;right:0;bottom:10px;font:700 15px var(--txt);color:#1c1303;background:var(--amber);padding:8px 14px;border-radius:12px;letter-spacing:.02em}
+#scr-int .pbar .trk{height:14px}#scr-int .pbar .tk{height:22px}
+.ivtrack .pb{background:rgba(245,158,11,.22);border:1px solid rgba(245,158,11,.55);top:-1px;bottom:-1px}
+.ivtrack .db{background:var(--green);top:-1px;bottom:-1px}.ivtrack .db.lo{background:var(--blue)}.ivtrack .db.hi{background:var(--rose)}.ivtrack .db.skip{background:#2a3439}
+.ivtrack .cb{background:var(--amber);top:-1px;bottom:-1px}
+.ivtrack .pos{width:4px;top:-5px;bottom:-5px;background:var(--ink);border-radius:2px;transform:translateX(-2px);box-shadow:0 0 0 2px var(--bg)}
+.ivtrack .clear{left:0;background:var(--route)}
+.ivm{color:var(--amber)!important;font-weight:600}.ivm.on{color:var(--bg)!important;background:var(--amber);padding:2px 9px;border-radius:999px}
+.band.ivb{color:var(--amber)!important}
+.rowset.seg3{grid-template-columns:repeat(3,minmax(0,1fr))}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chipb{appearance:none;display:flex;align-items:center;gap:8px;height:38px;padding:0 12px;border-radius:11px;border:1.5px solid var(--line2);background:var(--card);color:var(--dim);font:600 14px var(--txt);cursor:pointer}
+.chipb i{width:14px;height:14px;border-radius:4px;border:2px solid var(--line2);flex:none}
+.chipb small{font-size:12px;color:var(--dim2);font-weight:500}
+.chipb.on{border-color:var(--amber);color:var(--ink);background:#15110a}.chipb.on i{background:var(--amber);border-color:var(--amber)}
+.pill.ivp{background:var(--amber-bg);color:var(--amber);white-space:normal;line-height:1.35;border-radius:12px;padding:4px 10px}
+.tcard.hold .prog i{background:var(--green)}
 .ibot{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;font-size:15px;color:var(--dim);font-variant-numeric:tabular-nums}
 .ibot .la{display:flex;flex-direction:column;gap:2px}
 .ibot .la .num{font-size:48px;line-height:.95}
@@ -358,14 +405,14 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
   <div class="g-main">
     <div class="col left">
       <div class="card pcard">
-        <div class="hd"><span>Power · 30 s</span><span class="band" id="m-band"></span></div>
+        <div class="hd"><span id="m-pwl">Power · 30 s</span><span class="band" id="m-band"></span></div>
         <div class="big"><span class="num" id="m-pw">–</span><span class="unit">W</span></div>
         <div class="pbar"><div class="trk" id="m-trk"><i class="z lo"></i><i class="z on"></i><i class="z hi"></i><i class="z xx"></i><b class="fill" id="m-fill"></b><div class="tk" id="m-tk"></div></div><span class="p5"><small>5 s</small><b id="m-p5">–</b></span></div>
       </div>
       <div class="card lapcard">
         <div class="c1"><span class="lbl" id="m-lapno">Lap 1</span><span class="nm" id="m-lapnm">–</span><span class="lbl" id="m-lapleft"></span></div>
-        <div class="c2"><div class="row"><span>Lap time</span><span class="pill good" id="m-lapd" hidden></span></div><span class="num v" id="m-lapt">0:00</span></div>
-        <div class="c3"><span class="lbl">Lap avg</span><span style="display:flex;align-items:baseline;gap:4px"><span class="num v w" id="m-lapw">–</span><span class="unit" style="font-size:20px">W</span></span></div>
+        <div class="c2"><div class="row"><span id="m-lapl1">Lap time</span><span class="pill good" id="m-lapd" hidden></span></div><span class="num v" id="m-lapt">0:00</span></div>
+        <div class="c3"><span class="lbl" id="m-lapl2">Lap avg</span><span style="display:flex;align-items:baseline;gap:4px"><span class="num v w" id="m-lapw">–</span><span class="unit" style="font-size:20px">W</span></span></div>
       </div>
     </div>
     <div class="col metrics">
@@ -406,13 +453,13 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
   </div>
   <div class="rcol">
     <div class="card pcard">
-      <div class="hd"><span>Power · 30 s</span><span class="band" id="p-band"></span></div>
+      <div class="hd"><span id="p-pwl">Power · 30 s</span><span class="band" id="p-band"></span></div>
       <div class="big"><span class="num" id="p-pw">–</span><span class="unit">W</span></div>
       <div class="pbar"><div class="trk" id="p-trk"><i class="z lo"></i><i class="z on"></i><i class="z hi"></i><i class="z xx"></i><b class="fill" id="p-fill"></b><div class="tk" id="p-tk"></div></div><span class="p5"><small>5 s</small><b id="p-p5">–</b></span></div>
     </div>
     <div class="card lapmini">
       <div class="row"><span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis"><b id="p-lapno">Lap 1</b> · <span id="p-lapnm">–</span></span><span class="pill good" id="p-lapd" hidden></span></div>
-      <div class="vals"><span><span class="num" id="p-lapt">0:00</span><small>lap time</small></span><span><span class="num" id="p-lapw" style="color:var(--green)">–</span><span class="unit" style="font-size:18px;margin-left:4px">W avg</span></span></div>
+      <div class="vals"><span><span class="num" id="p-lapt">0:00</span><small id="p-laptl">lap time</small></span><span><span class="num" id="p-lapw" style="color:var(--green)">–</span><span class="unit" style="font-size:18px;margin-left:4px">W avg</span></span></div>
     </div>
     <div class="mini3">
       <div class="card"><span class="lbl">km/h</span><span class="num" id="p-v">–</span></div>
@@ -425,25 +472,27 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
 <!-- ============ INTERVALS ============ -->
 <section class="screen off" id="scr-int">
   <header class="strip">
-    <div class="l"><b id="i-clock">--:--</b><span id="i-name">VO2 max · 5 × 3 min</span></div>
+    <div class="l"><b id="i-clock">--:--</b><span id="i-name">Intervals</span><span class="gpill" id="i-goal" hidden><i id="i-goalm"></i><b id="i-goalt"></b></span></div>
     <div class="r blocks" id="i-blocks"></div>
   </header>
   <div class="g-int">
     <div class="card tcard" id="i-tcard">
-      <span class="hd" id="i-hd">Lap 1 · time left</span>
-      <span class="num cd" id="i-cd">3:00</span>
-      <div style="display:flex;flex-direction:column;gap:6px"><div class="prog"><i id="i-prog"></i></div><span class="sub" id="i-sub"></span></div>
+      <div class="thd"><span class="hd" id="i-hd">–</span><span class="tag" id="i-tag" hidden></span></div>
+      <div class="tmid" id="i-mid"><span class="num cd" id="i-cd">–</span><span class="unit cdu" id="i-cdu"></span></div>
+      <div class="tfoot" id="i-tfoot"><div class="prog"><i id="i-prog"></i></div><span class="sub" id="i-sub"></span></div>
+      <div class="presets" id="i-presets" hidden></div>
     </div>
-    <div class="card pcard">
+    <div class="card pcard" id="i-pcard">
       <div class="hd"><span id="i-pwl">Power · 10 s</span><span class="band" id="i-band"></span></div>
-      <div class="big"><span class="num" id="i-pw">–</span><span class="unit">W</span></div>
+      <div class="big"><span class="num" id="i-pw">–</span><span class="unit">W</span><span class="istart" id="i-start" hidden>Tap to start</span></div>
+      <div class="pbar"><div class="trk" id="i-trk"><i class="z lo"></i><i class="z on"></i><i class="z hi"></i><i class="z xx"></i><b class="fill" id="i-fill"></b><div class="tk" id="i-tk"></div></div><span class="p5"><small>5 s</small><b id="i-p5">–</b></span></div>
       <div class="ibot">
         <div class="la"><span class="lbl" id="i-lapl">Lap avg</span><span style="display:flex;align-items:baseline;gap:4px"><span class="num" id="i-lapw">–</span><span class="unit" style="font-size:20px">W</span></span></div>
         <div class="sm"><span><b id="i-cad">–</b> rpm</span><span><b id="i-hr" style="color:var(--hr)">–</b> bpm</span><span><b id="i-v">–</b> km/h</span></div>
       </div>
     </div>
   </div>
-  <footer class="routebar"><span id="i-sec">–</span><div class="track"><i class="done" id="i-clear" style="left:0;width:0;background:var(--route)"></i></div><span id="i-clr"></span></footer>
+  <footer class="routebar"><span id="i-sec">–</span><div class="track ivtrack" id="i-track"></div><span id="i-clr"></span></footer>
 </section>
 
 <!-- ============ MENU ============ -->
@@ -470,7 +519,7 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
     <div>
       <div class="lbl" id="s-title">Morning ride · Lier → Exxon</div>
       <div class="num tt" id="s-time">70:12</div>
-      <div style="display:flex;gap:8px;align-items:center;margin-top:8px"><span class="pill good" id="s-rec">0:32 faster than record</span></div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap"><span class="pill good" id="s-rec">0:32 faster than record</span><span class="pill ivp" id="s-iv" hidden></span></div>
     </div>
     <div class="stats">
       <div><span>Distance</span><b class="num" id="s-dist">38.8</b> <span style="display:inline">km</span></div>
