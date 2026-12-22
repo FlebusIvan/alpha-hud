@@ -202,6 +202,43 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
 .ivtrack .cb{background:var(--amber);top:-1px;bottom:-1px}
 .ivtrack .pos{width:4px;top:-5px;bottom:-5px;background:var(--ink);border-radius:2px;transform:translateX(-2px);box-shadow:0 0 0 2px var(--bg)}
 .ivtrack .clear{left:0;background:var(--route)}
+/* ---------- FTP test ---------- */
+#scr-ftp .pcard .big{position:relative}
+.fhr{position:absolute;right:0;bottom:0;display:flex;flex-direction:column;align-items:flex-end;gap:3px}
+.fhr small{font-size:13px;color:var(--dim)}
+#scr-ftp .pcard .big .fhr .num{font-size:104px;line-height:.86;color:var(--hr)}
+#scr-ftp .pcard .big .num{font-size:132px;line-height:.88}
+#scr-ftp .pcard .band.ivon{color:var(--amber)}
+#scr-ftp .pbar{align-items:center}
+#scr-ftp .pbar .trk{height:42px;border-radius:12px}
+#scr-ftp .pbar .fill{height:26px;top:8px;bottom:auto;margin:0;transform:none;border-radius:8px}
+#scr-ftp .pbar .z.lo{border-radius:12px 0 0 12px}#scr-ftp .pbar .z.xx{border-radius:0 12px 12px 0}
+#scr-ftp .pbar .tk{height:54px;width:6px;top:-6px;margin:0;transform:translateX(-3px)}
+#scr-ftp .blocks i{min-width:40px}
+.fbot{gap:10px}.fbot .la .num{font-size:44px}
+.fbot .fsm{flex-direction:column;gap:4px;padding-bottom:2px;font-size:15px;text-align:right}
+.tcard.fidle .num.cd{color:var(--amber)}
+.goalset{display:flex;gap:8px;align-items:center;font-size:14px;color:var(--dim)}
+.goalset span{flex:1}
+.gbtn{appearance:none;width:84px;height:48px;border-radius:13px;border:1.5px solid var(--line2);background:#0b0f11;color:var(--ink);font:700 18px var(--txt);cursor:pointer}
+.gbtn:active{border-color:var(--amber)}
+.ftrack .seg{background:#1d262b}
+.ftrack .done{border-radius:4px 0 0 4px;transition:width .9s linear,background .6s}
+.ftrack .cut{width:3px;top:-1px;bottom:-1px;background:var(--bg);border-radius:0;z-index:2}
+.ftrack .chk{width:4px;top:-5px;bottom:-5px;background:var(--amber);border-radius:2px;transform:translateX(-2px);z-index:3}
+.g-ftp{grid-template-columns:minmax(0,300px) minmax(0,1fr)}
+#scr-ftp .tcard{padding:14px 18px 14px}
+#scr-ftp .tcard .num.cd{font-size:84px}#scr-ftp .tcard .cdu{font-size:28px}
+#scr-ftp .tcard .sub{white-space:normal;line-height:1.3;height:36px}
+.fstat{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;border-top:1px solid var(--line2);padding-top:8px}
+.fstat .la{display:flex;flex-direction:column;gap:3px}.fstat .lbl{white-space:nowrap}
+.fstat .num{font-size:50px;line-height:.9}
+#scr-ftp .pcard .big{margin-top:0;height:150px;align-items:flex-end}
+#scr-ftp .pcard .big .num{font-size:174px;line-height:.86}
+#scr-ftp .pcard .big .fhr .num{font-size:108px}#scr-ftp .fhr{bottom:5px}
+#scr-ftp .pbar .trk{height:50px}#scr-ftp .pbar .fill{height:32px;top:9px}#scr-ftp .pbar .tk{height:62px}
+#scr-ftp .pbar .p5 b{font-size:32px}#scr-ftp .pbar .p5{min-width:48px}
+.fbot{justify-content:flex-end}.fbot .fsm{flex-direction:row;gap:22px;font-size:17px;padding:0}
 .ivm{color:var(--amber)!important;font-weight:600}.ivm.on{color:var(--bg)!important;background:var(--amber);padding:2px 9px;border-radius:999px}
 .band.ivb{color:var(--amber)!important}
 .rowset.seg3{grid-template-columns:repeat(3,minmax(0,1fr))}
@@ -493,6 +530,32 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);overflow:hi
     </div>
   </div>
   <footer class="routebar"><span id="i-sec">–</span><div class="track ivtrack" id="i-track"></div><span id="i-clr"></span></footer>
+</section>
+
+<section class="screen off" id="scr-ftp">
+  <header class="strip">
+    <div class="l"><b id="f-clock">--:--</b><span id="f-name">20-min test</span></div>
+    <div class="r blocks" id="f-blocks"></div>
+  </header>
+  <div class="g-int g-ftp">
+    <div class="card tcard" id="f-tcard">
+      <div class="thd"><span class="hd" id="f-hd">–</span><span class="tag" id="f-tag" hidden></span></div>
+      <div class="tmid"><span class="num cd" id="f-cd">–</span><span class="unit cdu" id="f-cdu"></span></div>
+      <div class="fstat"><div class="la"><span class="lbl">Average</span><span class="num" id="f-avg">–</span></div>
+        <div class="la"><span class="lbl" id="f-needl">Need</span><span class="num" id="f-need">–</span></div>
+        <div class="la"><span class="lbl" id="f-pacel">Last 5 min</span><span class="num" id="f-pace">–</span></div></div>
+      <div class="tfoot"><div class="prog" id="f-progw"><i id="f-prog"></i></div><span class="sub" id="f-sub"></span></div>
+    </div>
+    <div class="card pcard" id="f-pcard">
+      <div class="hd"><span id="f-pwl">Power · 30 s</span><span class="band" id="f-band"></span></div>
+      <div class="big"><span class="num" id="f-pw">–</span><span class="fhr" id="f-hrbox"><small>Heart rate</small><b class="num" id="f-hr">–</b></span><span class="istart" id="f-start" hidden>Tap to start</span></div>
+      <div class="pbar"><div class="trk" id="f-trk"><i class="z lo"></i><i class="z on"></i><i class="z hi"></i><i class="z xx"></i><b class="fill" id="f-fill"></b><div class="tk" id="f-tk"></div></div><span class="p5"><small>5 s</small><b id="f-p5">–</b></span></div>
+      <div class="ibot fbot">
+        <div class="sm fsm"><span><b id="f-cad">–</b> rpm</span><span><b id="f-v">–</b> km/h</span></div>
+      </div>
+    </div>
+  </div>
+  <footer class="routebar"><span id="f-l">Ready</span><div class="track ftrack" id="f-track"></div><span id="f-r">Checkpoint at 10:00</span></footer>
 </section>
 
 <!-- ============ MENU ============ -->
