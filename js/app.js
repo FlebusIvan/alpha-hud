@@ -3,7 +3,7 @@ import { Sensor } from './ble.js';
 import { MapView, corridorTiles, TILEJSON } from './map.js';
 import { BikeCheck, fetchWeather, headComp, windWatts, compass, BIKE, CRR, G, KSH } from './physics.js';
 
-const VERSION = '1.15';
+const VERSION = '1.23';
 const $ = id => document.getElementById(id);
 const stage = $('stage');
 const qs = new URLSearchParams(location.search);
@@ -255,6 +255,7 @@ function finishRide(auto) {
   if (last && last.k != null && (match.s == null || match.s < last.s1 - 150)) last.partial = true;   // finished mid-section: not a best lap
   closeLap(t, match.s); ride.done = true; ride.tEnd = t;
   if (ivOn()) ivFinish(true);
+  if (ftpOn()) ftpEnd(true);
   const r = match.route; ride.total = (t - ride.t0) / 1000;
   if (r && ride.sStart != null && ride.sStart < 400 && match.s != null && match.s > r.total - 150) {
     ride.full = true; ride.recDelta = ride.total + r.recordAt(ride.sStart) - r.record.time;
@@ -354,6 +355,7 @@ function second() {
   if (live.hr != null) { lap.hr += live.hr; lap.hn++; }
   // intervals
   ivTick(t, p1);
+  ftpTick(t, p1);
 }
 
 /* ---------------- intervals: timed sets and route blocks ----------------
@@ -501,7 +503,7 @@ function ivTap() {
   render(true);
 }
 // the power band that counts right now: the interval target during a block or rep, else the commute band
-function bandNow() { if (ivWork()) { const w = P_(); return { lo: w.lo, hi: w.hi, sm: Math.max(1, Math.min(30, w.smooth || 10)), iv: true }; } return { lo: S.bandLo, hi: S.bandHi, sm: 30, iv: false }; }
+function bandNow() { if (ftpOn()) { const b = ftpBand(ftpPhase(ftp.el)); return { lo: b.lo, hi: b.hi, sm: ftpWin(), iv: true }; } if (ivWork()) { const w = P_(); return { lo: w.lo, hi: w.hi, sm: Math.max(1, Math.min(30, w.smooth || 10)), iv: true }; } return { lo: S.bandLo, hi: S.bandHi, sm: 30, iv: false }; }
 // one estimate of the time left in a route block: distance left over the speed of this block so far
 function blockLeft(b) {
   const s = match.s; if (!b || b.s1 == null || s == null) return null;
@@ -510,6 +512,202 @@ function blockLeft(b) {
   return { d: dLeft, t: dLeft / vb, f: b.s0 != null && b.s1 > b.s0 ? Math.min(1, Math.max(0, (s - b.s0) / (b.s1 - b.s0))) : 0 };
 }
 const ivCode = () => !iv.key ? '' : iv.state === 'armed' ? 'A' : iv.state === 'work' ? (isRoute() ? 'B' + (iv.cur ? iv.cur.no : '') : 'W' + iv.rep) : iv.state === 'rest' ? 'R' + iv.rep : iv.state === 'hold' ? 'H' : iv.state === 'paused' ? 'P' : iv.state === 'lead' ? 'L' : iv.state === 'done' ? 'D' : '';
+
+
+/* ---------------- beeps ----------------
+   sharp 3 kHz tones at full level (phone media volume decides the rest); any sound failure is swallowed so it can never touch the ride */
+if (S.beep == null) S.beep = 1;
+let actx = null; const beepLog = [];
+function audioOn() { try { if (!actx) { const A = window.AudioContext || window.webkitAudioContext; if (!A) return null; actx = new A(); } if (actx.state !== 'running') actx.resume().catch(() => {}); return actx; } catch (e) { return null; } }
+document.addEventListener('pointerdown', () => { if (S.beep) audioOn(); }, { capture: true });   // Chrome only allows sound after a touch
+document.addEventListener('visibilitychange', () => { if (!document.hidden && actx && S.beep) audioOn(); });
+const BEEPS = { phase: [[3000, .28]], check: [[3000, .2], [3000, .2]], last: [[3000, .15], [3000, .15], [3000, .15]], done: [[3000, 1.3]], pause: [[2200, .35]], go: [[2600, .14], [3300, .3]] };
+function beep(kind, force) {
+  if (!S.beep && !force) return;
+  beepLog.push(kind);
+  try {
+    const a = audioOn(); if (!a) return;
+    const play = () => { let t = a.currentTime + 0.03;
+      for (const [f, d] of BEEPS[kind]) {
+        const o = a.createOscillator(), g = a.createGain(); o.type = 'square'; o.frequency.value = f;
+        g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(1, t + 0.006); g.gain.setValueAtTime(1, t + d - 0.01); g.gain.linearRampToValueAtTime(0, t + d);
+        o.connect(g); g.connect(a.destination); o.start(t); o.stop(t + d + 0.02); t += d + 0.12;
+      } };
+    if (a.state === 'running') play(); else a.resume().then(play).catch(() => {});
+  } catch (e) { /* no sound, ride goes on */ }
+}
+
+/* ---------------- FTP test: 20 minutes, paced in phases ----------------
+   The screen works only in watts: a target average for the 20 minutes, with each phase as a band around it. No FTP is shown;
+   that is worked out afterwards from the ride file, so it cannot steer the effort.
+   A checkpoint at 10:00 keeps plan A when the average is within 3 W of target, else switches to plan B (goal − 5 W). */
+if (S.ftpSet == null) S.ftpSet = 300;                                  // FTP goal: only shown in menu > Targets
+const FTP_TOL = 4;                                                       // watts either side of a phase band that still count as on target
+const ftpA = () => ftp.T || Math.round(S.ftpSet / 0.95);                 // target 20-min average; fixed once a test starts
+const FTP_LEN = 1200;
+const FTP_PH = [   // [from s, to s, name, low offset, high offset from the target average, hint]
+  [0, 120, 'Start calm', -6, -3, 'It feels easy · hold back'],
+  [120, 360, 'Settle in', -1, 1, 'Calm, steady breathing'],
+  [360, 480, 'Loop zone', -1, 1, 'Ride it smooth · the clock waits for you'],
+  [480, 600, 'Find your rhythm', -1, 1, 'Steady again · nothing to win back'],
+  [600, 900, 'Hold on', -1, 4, 'The hard part · count down the kilometres'],
+  [900, 1080, 'Build', 4, 9, 'Only if there is room left'],
+  [1080, 1200, 'Empty the tank', 9, 60, 'Everything · last minute flat out'],
+];
+const ftpIdle = () => ({ state: 'idle', T: 0, since: 0, loop: false, loopSec: 0, loopSum: 0, el: 0, sum: 0, n: 0, win: [], ph: FTP_PH.map(() => ({ sum: 0, n: 0 })), planB: false, chk: null, hrMax: 0, hrSum: 0, hrN: 0, h1: 0, h1n: 0, confirm: 0, res: null });
+let ftp = ftpIdle();
+const ftpOn = () => ftp.state === 'run';
+const ftpT = () => ftp.planB ? ftpA() - 5 : ftpA();                 // target 20-min average (plan B: 5 W lower)
+const ftpPhase = el => { for (let k = 0; k < FTP_PH.length; k++) if (el < FTP_PH[k][1]) return k; return FTP_PH.length - 1; };
+function ftpBand(k) { const T = k >= 4 ? ftpT() : ftpA(), f = FTP_PH[k]; return { lo: T + f[3], hi: T + f[4], T }; }
+function ftpStart() {
+  if (ftpOn()) return;
+  if (!ride) newRide();
+  if (ivOn()) ivFinish(true);
+  ftp = ftpIdle(); ftp.T = ftpA(); ftp.state = 'run';
+  const b = ftpBand(0); toast(`20-min test · go · start calm ${b.lo}–${b.hi} W`, 'ok');
+  render(true);
+}
+function ftpStats() {
+  const avg = ftp.n ? ftp.sum / ftp.n : null, h2n = ftp.n - ftp.h1n;
+  return { avg: avg == null ? null : Math.round(avg), hrAvg: ftp.hrN ? Math.round(ftp.hrSum / ftp.hrN) : null, hrMax: ftp.hrMax || null,
+    h1: ftp.h1n ? Math.round(ftp.h1 / ftp.h1n) : null, h2: h2n > 0 ? Math.round((ftp.sum - ftp.h1) / h2n) : null };
+}
+function ftpEnd(early) {
+  if (!ftpOn()) return;
+  ftp.state = 'done'; ftp.res = ftpStats(); ftp.res.early = !!early; ftp.res.el = ftp.el;
+  const r = ftp.res;
+  if (early) toast(`Test stopped at ${fmtT(ftp.el)} · ${r.avg ?? '–'} W avg`, '');
+  else toast(`20-min test done · ${r.avg} W average`, 'ok');
+  render(true);
+}
+// the loop at the canal junction near Oelegem: when power drops there the test clock waits, so 20 full minutes of work remain
+const LOOP = { lat: 51.2053, lon: 4.6135, r: 300, max: 90 };
+function inLoop(t) {
+  const g = live.gps && t - live.gpsT < 5000 ? live.gps : null;
+  return g ? hav(g.lat, g.lon, LOOP.lat, LOOP.lon) < LOOP.r : ftp.el >= 330 && ftp.el < 510;   // without GPS: by the clock
+}
+function ftpLoop(t, p) {                                  // true while the clock waits
+  const T = ftpT();
+  if (!ftp.loop) {
+    const p3 = avg(3);
+    if (ftp.loopSec < LOOP.max && p3 != null && p3 < T - 30 && inLoop(t)) { ftp.loop = true; beep('pause'); toast('Loop · clock paused · ride it safely', 'ok'); }
+  } else {
+    const p5 = avg(5);
+    if (p5 >= T - 12 || ftp.loopSec >= LOOP.max) { ftp.loop = false; beep('go'); toast(`Clock running · steady ${ftpBand(ftpPhase(ftp.el)).lo}–${ftpBand(ftpPhase(ftp.el)).hi} W`, 'ok'); }
+  }
+  if (ftp.loop) { ftp.loopSec++; ftp.loopSum += p || 0; }
+  return ftp.loop;
+}
+// pacing number: 30-s average, but never reaching back past the start or the loop, so it is honest straight away
+const ftpWin = () => !ftpOn() ? 30 : ftp.loop ? 5 : Math.max(5, Math.min(30, ftp.since));
+function ftpTick(t, p) {
+  if (!ftpOn()) return;
+  ftp.since = ftp.loop ? 0 : ftp.since + 1;
+  if (ftpLoop(t, p)) { const h = live.hr != null && t - live.hrT < 5000 ? live.hr : null; if (h != null) ftp.hrMax = Math.max(ftp.hrMax, h); return; }
+  const k = ftpPhase(ftp.el);
+  if (p != null) { ftp.win.push(p); if (ftp.win.length > 300) ftp.win.shift(); ftp.sum += p; ftp.n++; ftp.ph[k].sum += p; ftp.ph[k].n++; if (ftp.el < FTP_LEN / 2) { ftp.h1 += p; ftp.h1n++; } }
+  const hr = live.hr != null && t - live.hrT < 5000 ? live.hr : null;
+  if (hr != null) { ftp.hrSum += hr; ftp.hrN++; ftp.hrMax = Math.max(ftp.hrMax, hr); }
+  ftp.el++;
+  if (ftp.el === 600) {                                   // checkpoint
+    beep('check');
+    const a = ftp.n ? ftp.sum / ftp.n : 0, T = ftpA();
+    if (a >= T - 3) { ftp.chk = { ok: true, a: Math.round(a) }; toast(`Checkpoint · ${Math.round(a)} W avg · on track · hold on`, 'ok'); }
+    else { ftp.planB = true; ftp.chk = { ok: false, a: Math.round(a) }; toast(`Checkpoint · ${Math.round(a)} W avg · plan B · aim for ${ftpT()} W avg`, ''); }
+  }
+  if (ftp.el >= FTP_LEN) { beep('done'); ftpEnd(false); return; }
+  if (ftp.el === FTP_LEN - 60) { beep('last'); toast('Last minute · everything', 'ok'); }
+  const k2 = ftpPhase(ftp.el);
+  if (k2 !== k && ftp.el !== 600) { beep('phase'); const b = ftpBand(k2); toast(`${FTP_PH[k2][2]} · ${k2 === 6 ? b.lo + '+ W' : b.lo + '–' + b.hi + ' W'}`, 'ok'); }
+}
+function ftpTap() {
+  if (ftp.state === 'idle') { ftpStart(); return; }
+  if (ftp.state === 'done') { ftp = ftpIdle(); render(true); return; }
+  if (Date.now() - ftp.confirm < 3500) { ftpEnd(true); return; }
+  ftp.confirm = Date.now(); toast('Tap again to stop the test'); render(true);
+}
+const ftpCode = () => ftpOn() ? ftp.loop ? 'FL' : 'F' + (ftpPhase(ftp.el) + 1) : '';
+// what the test needs from here: the average for the time left, and the last 5 minutes
+function ftpNeed() {
+  const left = FTP_LEN - ftp.el, T = ftpT();
+  const need = left > 0 ? (T * (ftp.n + left) - ftp.sum) / left : null;
+  return { left, need: need == null ? null : Math.round(need), last5: ftp.win.length >= 30 ? Math.round(avgArr(ftp.win)) : null };
+}
+let ftpTrackKey = '';
+function renderFtp(t, cadTxt, hrTxt, vk) {
+  const on = ftpOn(), done = ftp.state === 'done', idle = ftp.state === 'idle';
+  const k = on ? ftpPhase(ftp.el) : 0, B = ftpBand(k), T = ftpT();
+  set('f-clock', clock());
+  set('f-name', `20-min test · ${T} W avg${ftp.planB ? ' · plan B' : ''}`);
+  // phase chips: average of each phase, coloured against its own band
+  const bl = $('f-blocks'), chips = FTP_PH.map((f, i) => {
+    const ph = ftp.ph[i], a = ph.n ? Math.round(ph.sum / ph.n) : null, b = ftpBand(i);
+    if (on && i === k) return ['now', a ?? '…'];
+    if (a == null) return ['fut', i + 1];
+    return [a < b.lo - 3 ? 'lo' : i < 6 && a > b.hi + 5 ? 'hi' : 'on', a];
+  });
+  const ck = chips.map(c => c.join(':')).join(',');
+  if (bl._k !== ck) { bl._k = ck; bl.innerHTML = chips.map(([c, x]) => `<i class="${c}">${x}</i>`).join(''); }
+  // left card: time left, phase and its hint
+  const tc = $('f-tcard'); tc.className = 'card tcard ' + (idle ? 'fidle' : done ? 'done' : '');
+  $('f-progw').hidden = idle;
+  const tag = $('f-tag'), sub = $('f-sub'); let hd, cd, cdu = '', sb, tg = '', tgc = '', prog = 0, warn = false;
+  if (idle) { hd = 'Target average'; cd = ftpA(); cdu = 'W'; sb = 'Tap the power side to start, once up to speed'; }
+  else if (done) {
+    const r = ftp.res; hd = r.early ? `Stopped at ${fmtT(r.el)}` : '<b>Test done</b> · 20-min average';
+    cd = r.avg ?? '–'; cdu = 'W';
+    sb = `Halves ${r.h1 ?? '–'} → ${r.h2 ?? '–'} W${ftp.loopSec ? ` · loop ${ftp.loopSec} s left out` : ''}`;
+    prog = 100; tg = 'done'; tgc = 'green';
+  } else {
+    hd = `<b>${k + 1}/7 · ${FTP_PH[k][2]}</b>`;
+    cd = fmtT(FTP_LEN - ftp.el); cdu = ''; prog = ftp.el / FTP_LEN * 100;
+    const toNext = FTP_PH[k][1] - ftp.el, nb = k < 6 ? ftpBand(k + 1) : null;
+    sb = FTP_PH[k][5] + (nb && toNext <= 20 ? ` · next ${FTP_PH[k + 1][2].toLowerCase()} in ${toNext} s` : '');
+    if (ftp.chk && ftp.el < 640) { sb = ftp.chk.ok ? `Checkpoint · ${ftp.chk.a} W · on track · hold on` : `Checkpoint · ${ftp.chk.a} W · plan B · ${ftpT()} W avg`; warn = !ftp.chk.ok; }
+    if (ftp.loop) sb = `Loop · build back up calmly · ${ftp.loopSec} s waited`;
+    if (Date.now() - ftp.confirm < 3500) { sb = 'Tap again to stop the test'; warn = true; }
+    tg = ftp.loop ? 'clock paused' : k === 6 ? 'all out' : ftp.el >= 540 && ftp.el < 600 ? 'checkpoint' : 'time left'; tgc = k === 6 ? 'green' : 'amber';
+  }
+  const hdEl = $('f-hd'); if (hdEl._h !== hd) { hdEl._h = hd; hdEl.innerHTML = hd; }
+  set('f-cd', cd); set('f-cdu', cdu); set(sub, sb); sub.className = 'sub' + (warn ? ' warn' : '');
+  tag.hidden = !tg; set(tag, tg); tag.className = 'tag ' + tgc; $('f-prog').style.width = prog + '%';
+  $('f-cd').style.color = ftp.loop && on ? 'var(--cyan)' : done ? 'var(--green)' : idle ? 'var(--amber)' : '';
+  // power card: 10 s power against the phase band
+  const win = ftpWin(), p10 = avg(win), hi = B.hi;       // the main pacing number
+  set('f-pwl', `Power · ${win} s · watts`);
+  set('f-pw', p10 == null ? '–' : p10);
+  const st = bandUI('f-pw', null, on ? p10 : null, B.lo - FTP_TOL, hi + FTP_TOL);
+  const p5 = avg(5); barUI('f', p10, p5, B.lo - FTP_TOL, hi + FTP_TOL);   // bar = the pacing number, white tick = 5 s
+  set('f-p5', p5 == null ? '–' : p5); $('f-p5').className = '';
+  const be = $('f-band');
+  if (on) { set(be, (p10 == null ? 'Target' : st === 's-on' ? 'On target' : st === 's-low' ? 'Below' : p10 > hi + 15 ? 'Too hard · ease off' : 'Above') + ' · ' + (k === 6 ? B.lo + '+' : B.lo + '–' + B.hi)); be.className = 'band ' + (p10 == null ? 'ivon' : st); be.style.color = ''; }
+  else { set(be, done ? 'Test done · upload the ride file' : `Hold ${T} W for 20 min`); be.className = 'band'; be.style.color = done ? 'var(--green)' : 'var(--amber)'; }
+  $('f-start').hidden = !idle; $('f-hrbox').hidden = idle;
+  // bottom: average so far, what the rest needs, where the pace leads
+  if (on || done) {
+    const st2 = ftpStats(), N = on ? ftpNeed() : null;
+    set('f-avg', st2.avg ?? '–'); $('f-avg').style.color = st2.avg == null ? '' : st2.avg >= T - 3 ? 'var(--green)' : st2.avg >= T - 8 ? 'var(--amber)' : 'var(--blue)';
+    set('f-needl', on ? 'Need' : 'Max HR'); set('f-need', on ? (N.need ?? '–') : (st2.hrMax ?? '–'));
+    $('f-need').style.color = !on ? '' : N.need == null ? '' : N.need <= T + 3 ? 'var(--green)' : N.need <= T + 10 ? 'var(--amber)' : 'var(--rose)';
+    set('f-pacel', on ? 'Last 5 min' : 'Avg HR'); set('f-pace', on ? (N.last5 ?? '–') : (st2.hrAvg ?? '–'));
+    $('f-pace').style.color = on && N.last5 != null ? (N.last5 >= T - 3 ? 'var(--green)' : N.last5 >= T - 8 ? 'var(--amber)' : 'var(--blue)') : '';
+  } else { set('f-avg', '–'); $('f-avg').style.color = ''; set('f-needl', 'Need'); set('f-need', T); $('f-need').style.color = ''; set('f-pacel', 'Last 5 min'); set('f-pace', '–'); $('f-pace').style.color = ''; }
+  set('f-cad', cadTxt); set('f-hr', hrTxt); set('f-v', vk);
+  // footer: 20-min bar split into the phases, done part coloured by how the average stands
+  const tr = $('f-track');
+  if (ftpTrackKey !== 'x') {
+    ftpTrackKey = 'x'; tr.innerHTML = '';
+    for (const f of FTP_PH) { const i = document.createElement('i'); i.className = 'seg'; i.style.left = (f[0] / FTP_LEN * 100) + '%'; i.style.width = ((f[1] - f[0]) / FTP_LEN * 100) + '%'; tr.appendChild(i); }
+    const cp = document.createElement('i'); cp.className = 'chk'; cp.style.left = '50%'; tr.appendChild(cp);
+    tr._d = document.createElement('i'); tr._d.className = 'done'; tr._d.style.left = 0; tr.appendChild(tr._d);
+    for (const f of FTP_PH.slice(1)) { const i = document.createElement('i'); i.className = 'cut'; i.style.left = (f[0] / FTP_LEN * 100) + '%'; tr.appendChild(i); }
+  }
+  tr._d.style.width = (on || done ? Math.min(FTP_LEN, ftp.el) / FTP_LEN * 100 : 0) + '%';
+  const sa = ftpStats().avg; tr._d.style.background = sa == null ? '' : sa >= T - 3 ? 'var(--green)' : sa >= T - 8 ? 'var(--amber)' : 'var(--blue)';
+  set('f-l', on ? `${fmtT(ftp.el)} in` : done ? 'Tap to reset' : 'Ready');
+  set('f-r', on ? (ftp.el < 600 ? `Checkpoint in ${fmtT(600 - ftp.el)}` : ftp.chk ? (ftp.chk.ok ? 'Plan A · checkpoint passed' : `Plan B · ${ftpT()} W avg`) : '') : done ? `Target was ${ftpA()} W` : 'Checkpoint at 10:00');
+}
 
 /* ---------------- demo player ---------------- */
 async function startDemo(speed, seek = 0) {
@@ -541,7 +739,7 @@ function stopDemo(ended) {
 }
 
 /* ---------------- screens & gestures ---------------- */
-const ORDER = ['scr-main', 'scr-map', 'scr-int'];
+const ORDER = ['scr-main', 'scr-map', 'scr-int', 'scr-ftp'];
 function show(id) {
   screen = id;
   for (const el of document.querySelectorAll('.screen')) {
@@ -578,6 +776,7 @@ stage.addEventListener('pointerup', e => {
   }
   if (!p.moved) {
     if (screen === 'scr-int') ivTap();
+    else if (screen === 'scr-ftp') ftpTap();
     else if (p.el.closest('.lapcard,.lapmini')) manualLap();
   }
 });
@@ -662,6 +861,7 @@ function pill(el, d, words) {
 const shortSec = n => n === 'Free block' ? 'Free' : n.replace('Albertkanaal push ', 'Alb ').replace('Netekanaal push', 'Nete').replace('Haven push', 'Haven').replace(/ push$/, '');
 const qCls = (a, w) => a == null ? '' : a < w.lo - 5 ? 'lo' : a > w.hi + 5 ? 'hi' : 'on';
 function ivMode() {                                       // one line for the strip on the commute screen
+  if (ftpOn()) return `20-min test · ${FTP_PH[ftpPhase(ftp.el)][2]} · ${fmtT(FTP_LEN - ftp.el)} left`;
   if (!ivOn()) return '';
   const w = P_();
   if (isRoute()) {
@@ -831,7 +1031,7 @@ function render(force) {
 
   if (screen === 'scr-main') {
     set('m-clock', clock()); set('m-ride', rideTime == null ? 'Ready · starts when you roll' : 'Ride ' + fmtT(rideTime));
-    set('m-mode', ivMode()); $('m-mode').className = ivWork() ? 'ivm on' : ivOn() ? 'ivm' : '';
+    set('m-mode', ivMode()); $('m-mode').className = ivWork() || ftpOn() ? 'ivm on' : ivOn() ? 'ivm' : '';
     if (r && recD != null) { set('m-rec-lbl', 'vs record ' + fmtT(r.record.time)); pill('m-rec', recD, true); } else { set('m-rec-lbl', r ? r.label + ' · record ' + fmtT(r.record.time) : ''); $('m-rec').hidden = true; }
     const B = bandNow(), pB = avg(B.sm); set('m-pwl', (B.iv ? 'Interval power · ' : 'Power · ') + B.sm + ' s');
     set('m-pw', pB == null ? '–' : pB); const st = bandUI('m-pw', null, pB, B.lo, B.hi); barUI('m', avg(5), pB, B.lo, B.hi);
@@ -900,6 +1100,7 @@ function render(force) {
     } else { chip.hidden = true; $('stopchip').hidden = true; mapState.next = null; mapState.stop = null; $('m-lapend').hidden = !gpsSeen; set('m-lapend', gpsSeen ? 'Off route' : ''); }
   }
   if (screen === 'scr-int') renderInt(t, L, cadTxt, hrTxt, vk);
+  if (screen === 'scr-ftp') renderFtp(t, cadTxt, hrTxt, vk);
 }
 
 function renderWindBike(t, v) {
@@ -1014,8 +1215,8 @@ function pane(p) {
   document.querySelectorAll('.sheet nav button[data-p]').forEach(b => b.classList.toggle('on', b.dataset.p === p));
   const el = $('pane');
   if (p === 'screens') {
-    el.innerHTML = `<h2>Go to</h2><div class="rowset" style="grid-template-columns:repeat(3,minmax(0,1fr))">
-      <button class="btn" data-go="scr-main">Commute</button><button class="btn" data-go="scr-map">Map</button><button class="btn" data-go="scr-int">Intervals</button></div>
+    el.innerHTML = `<h2>Go to</h2><div class="rowset" style="grid-template-columns:repeat(4,minmax(0,1fr))">
+      <button class="btn" data-go="scr-main">Commute</button><button class="btn" data-go="scr-map">Map</button><button class="btn" data-go="scr-int">Intervals</button><button class="btn" data-go="scr-ftp">20-min test</button></div>
       <h2>Ride</h2><div class="rowset"><button class="btn" id="mm-lap">Manual lap</button><button class="btn warn" id="mm-fin">Finish ride</button></div>
       <p class="note">Swipe left or right for the next screen. Laps split automatically at the canal sections on the commute, and every ${S.autolapKm} km elsewhere. The LAP button on the map (or a tap on the lap card) splits a lap anywhere; on the commute the canal laps still split by themselves.</p>`;
     el.querySelectorAll('[data-go]').forEach(b => b.addEventListener('click', () => { closeMenu(); if (!ride) newRide(); show(b.dataset.go); }));
@@ -1030,6 +1231,7 @@ function pane(p) {
   if (p === 'check') paneCheck();
   if (p === 'targets') {
     el.innerHTML = `<h2>Commute power band</h2><div class="rowset">${stepper('Lower limit', 'watts, 30 s average', 'bandLo', 5, 50, 600)}${stepper('Upper limit', 'watts, 30 s average', 'bandHi', 5, 50, 600)}</div>
+      <h2>20-min test</h2><div class="rowset">${stepper('FTP goal', 'watts · test target ' + Math.round(S.ftpSet / 0.95) + ' W average', 'ftpSet', 5, 200, 450)}<div class="field"><div class="fl"><b>Beeps</b>set media volume to max</div><div style="display:flex;gap:8px"><button class="btn small" id="bp-on">${S.beep ? 'On' : 'Off'}</button><button class="btn small" id="bp-test">Test beep</button></div></div></div>
       <h2>Cadence</h2><div class="rowset">${stepper('Lower', 'rpm', 'cadLo', 1, 50, 120)}${stepper('Upper', 'rpm', 'cadHi', 1, 50, 130)}</div>
       <h2>Power bar</h2><div class="rowset">${stepper('Amber zone', 'watts above the band before the bar turns red', 'overW', 5, 5, 80)}</div>
       <h2>Coast to stops</h2><div class="rowset">${stepper('Arrive at', 'km/h, then brake lightly', 'coastV', 1, 5, 30)}</div>
@@ -1037,6 +1239,8 @@ function pane(p) {
       <p class="note">The bar under the power number shows your 5-second power, the white tick your 30-second average. Heart rate turns amber, then red, when you go past these limits; it stays neutral during an interval set.</p>
       <h2>Laps off the commute</h2><div class="rowset">${stepper('Auto lap', 'km, 0 = off', 'autolapKm', 1, 0, 50)}</div>`;
     bindSteppers();
+    $('bp-on').addEventListener('click', () => { S.beep = S.beep ? 0 : 1; saveS(); pane('targets'); });
+    $('bp-test').addEventListener('click', () => { beep('last', true); setTimeout(() => toast(actx && actx.state === 'running' ? 'Beep played · not heard? Turn up the media volume' : 'Sound is blocked by the browser', actx && actx.state === 'running' ? 'ok' : 'err'), 300); });
   }
   if (p === 'workout') paneWorkout();
   if (p === 'map') {
@@ -1171,6 +1375,7 @@ function showSummary() {
   const ivp = $('s-iv'), ist = iv.key ? ivStats() : null;
   if (ist && ist.n) { ivp.hidden = false; set(ivp, isRoute() ? `${P_().name} · ${ist.n} block${ist.n === 1 ? '' : 's'} · ${fmtT(ist.on)} at threshold · ${ist.avg} W · ${ist.inb} % in band` : `${P_().name} · ${ist.n} reps · ${ist.avg} W avg`); }
   else ivp.hidden = true;
+  if (ftp.res) { ivp.hidden = false; set(ivp, ftp.res.early ? `20-min test stopped at ${fmtT(ftp.res.el)} · ${ftp.res.avg} W avg` : `20-min test · ${ftp.res.avg} W average`); }
   const dist = r && ride.full ? r.total : ride.dist;
   set('s-dist', (dist / 1000).toFixed(1)); set('s-v', (dist / ride.total * 3.6).toFixed(1));
   set('s-w', ride.pwN ? Math.round(ride.pwSum / ride.pwN) : '–'); set('s-hr', ride.hrN ? Math.round(ride.hrSum / ride.hrN) : '–');
@@ -1326,7 +1531,7 @@ function recRow(t, s, p1) {
   REC.rows.push([t, r1((t - ride.t0) / 1000, 0), g ? r1(g.lat, 6) : null, g ? r1(g.lon, 6) : null, g ? r1(g.acc, 1) : null, g ? r1(live.gv, 2) : null,
     r1(live.v, 2), live.vsrc, r1(ride.dist, 1), s == null ? null : r1(s, 1), ride.laps.length, p1, live.cad, live.hr != null && t - live.hrT < 5000 ? live.hr : null,
     live.wv == null ? null : r1(live.wv, 2), hd == null ? null : r1(hd, 0), wxx ? r1(wxx.ws, 2) : null, wxx ? r1(wxx.wd, 0) : null, wxx && hd != null ? r1(headComp(wxx, hd), 2) : null,
-    mo.ax, mo.ay, mo.az, mo.gx, mo.gy, mo.gz, mo.vib, mo.pp, mo.ra, mo.rb, mo.rg, mo.hz, ivCode()]);
+    mo.ax, mo.ay, mo.az, mo.gx, mo.gy, mo.gz, mo.vib, mo.pp, mo.ra, mo.rb, mo.rg, mo.hz, ftpCode() || ivCode()]);
   REC.meta.n++;
   if (REC.rows.length >= 15) recFlush();
 }
@@ -1444,6 +1649,6 @@ async function boot() {
   if (qs.get('demo')) { await startDemo(+qs.get('demo'), +(qs.get('seek') || 0)); if (qs.get('screen')) show(qs.get('screen')); if (qs.get('iv')) { ivStart(qs.get('wk')); for (let i = 0; i < +qs.get('iv') && demo; i++) demoStep(true); } render(true); }
   else startGPS();
   if (qs.get('menu')) { openMenu(); pane(qs.get('menu')); }
-  window.__hud = { ride: () => ride, match, routes, iv: () => iv, ivTap, ivStart, live, finishRide, show, demoStep, REC, rideCSV, MO, onPos };
+  window.__hud = { beepLog, actx: () => actx, ftp: () => ftp, ftpStart, ftpTap, ride: () => ride, match, routes, iv: () => iv, ivTap, ivStart, live, finishRide, show, demoStep, REC, rideCSV, MO, onPos };
 }
 boot();
