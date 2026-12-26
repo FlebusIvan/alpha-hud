@@ -3,7 +3,7 @@ import { Sensor } from './ble.js';
 import { MapView, corridorTiles, TILEJSON } from './map.js';
 import { BikeCheck, fetchWeather, headComp, windWatts, compass, BIKE, CRR, G, KSH } from './physics.js';
 
-const VERSION = '1.23';
+const VERSION = '1.24';
 const $ = id => document.getElementById(id);
 const stage = $('stage');
 const qs = new URLSearchParams(location.search);
@@ -157,10 +157,78 @@ function onPos(lat, lon, acc, spd, head, t) {
 }
 let gpsSeen = false;
 
+/* ---------------- own routes from GPX files ----------------
+   kept on this phone; resampled to a point every 10 m like the commute, cut into 5-km laps, no record until you have ridden it once */
+const NO_BEST = 99999, noBest = t => t == null || t >= NO_BEST;
+const MAX_GPX = 12;
+function parseGpx(text) {
+  const doc = new DOMParser().parseFromString(text, 'text/xml');
+  if (doc.getElementsByTagName('parsererror').length) throw new Error('This is not a readable GPX file');
+  const get = tag => [...doc.getElementsByTagNameNS('*', tag)];
+  let raw = get('trkpt'); if (raw.length < 2) raw = get('rtept');
+  const P = raw.map(e => [parseFloat(e.getAttribute('lat')), parseFloat(e.getAttribute('lon'))]).filter(p => Math.abs(p[0]) <= 90 && Math.abs(p[1]) <= 180);
+  if (P.length < 2) throw new Error('No route found in this file');
+  const nameEl = get('name').find(e => e.textContent.trim());
+  const pts = [P[0]]; let left = 10, tot = 0;                       // distance to the next 10-m point
+  for (let i = 1; i < P.length; i++) {
+    const [a, b] = P[i - 1], [c, d] = P[i], L = hav(a, b, c, d); tot += L; if (tot > 400e3) throw new Error('Route is longer than 400 km');
+    let x = left; while (x <= L) { const f = x / L; pts.push([a + (c - a) * f, b + (d - b) * f]); x += 10; } left = x - L;
+  }
+  if (pts.length < 30) throw new Error('Route is shorter than 300 m');
+  return { name: nameEl ? nameEl.textContent.trim() : '', pts: pts.map(q => [+q[0].toFixed(6), +q[1].toFixed(6)]) };
+}
+function gpxRoute(g) {
+  const total = (g.pts.length - 1) * 10, n = Math.max(1, Math.round(total / 5000)), sections = [];
+  for (let k = 0; k < n; k++) {
+    const s0 = Math.round(total * k / n / 10) * 10, s1 = k === n - 1 ? total : Math.round(total * (k + 1) / n / 10) * 10;
+    sections.push({ name: `Km ${Math.round(s0 / 1000)}–${Math.round(s1 / 1000)}`, kind: 'easy', s0, s1, best: NO_BEST, profile: [0, 0] });
+  }
+  const r = new Route(g.id, { pts: g.pts, total, sections, record: { time: NO_BEST, profile: [0, 0] }, from: 'Start', to: 'Finish', label: g.name }, g.pts[0][0]);
+  r.gpx = true; r.stops = []; return r;
+}
+const gpxList = () => loadJSON('hud.gpx', []);
+function storeGpx(list) { try { localStorage.setItem('hud.gpx', JSON.stringify(list)); return true; } catch (e) { return false; } }
+function loadGpxRoutes() { for (const g of gpxList()) { try { routes[g.id] = gpxRoute(g); } catch (e) {} } }
+function dropRoute() { match.route = null; match.s = null; match.i = -1; match.li = -1; match.off = 0; renderGarage(); }
+async function importGpx(file) {
+  const g = parseGpx(await file.text()), list = gpxList();
+  if (list.length >= MAX_GPX) throw new Error(`You have ${MAX_GPX} routes · delete one first`);
+  g.name = (g.name || file.name.replace(/\.gpx$/i, '').replace(/^[0-9a-f]{8}-/, '').replace(/_/g, ' ')).trim().slice(0, 40) || 'My route';
+  g.id = 'GPX_' + Date.now(); const r = gpxRoute(g);
+  if (!storeGpx([...list, g])) throw new Error('No storage left on this phone · delete a route first');
+  routes[g.id] = r;
+  if (!ride || !ride.started || ride.done) { S.routeSel = g.id; saveS(); if (match.route) dropRoute(); }
+  return r;
+}
+function deleteGpx(id) {
+  storeGpx(gpxList().filter(g => g.id !== id)); if (match.route === routes[id]) dropRoute();
+  delete routes[id]; const all = loadJSON('hud.bests', {}); delete all[id]; saveJSON('hud.bests', all);
+  if (S.routeSel === id) S.routeSel = 'auto'; saveS();
+}
+// position on an own route: these can loop or go out and back over the same road, so look close by first, then ahead, never just "nearest"
+function projectOwn(r, lat, lon) {
+  const on = ride && ride.started && !ride.done, li = match.li ?? -1; let p;
+  if (!on) { p = r.project(lat, lon, 0, 0, 40); return p.d < 60 ? p : null; }                 // before the start: only the start counts, also on a loop
+  if (match.i >= 0) {
+    p = r.project(lat, lon, match.i, 1, 8); if (p.d < 20) return p;                          // mostly forward: at a turnaround both directions are equally near
+    p = r.project(lat, lon, match.i, 6, 25); if (p.d < 25) return p;
+    p = r.project(lat, lon, match.i, 15, 90); if (p.d < 60) return p;
+  }
+  if (li >= 0) { p = r.project(lat, lon, li, 30, 600); if (p.d < 40) return p; p = r.project(lat, lon, li, 30, r.n); if (p.d < 40) return p; }
+  else { p = r.project(lat, lon, 0, 0, Math.floor(r.n / 2)); if (p.d < 40) return p; }         // joining late: first half first
+  p = r.project(lat, lon, -1); return p.d < 40 && p.s < r.total - 500 ? p : null;             // never jump straight to the finish
+}
+
 /* ---------------- route matching ---------------- */
 const match = { route: null, s: null, i: -1, off: 0, sT: 0, sPrev: null, sPrevT: 0 };
 function matchRoute(lat, lon, t) {
   const r = match.route;
+  if (r && r.gpx) {
+    const p = projectOwn(r, lat, lon);
+    if (p) { match.s = p.s; match.i = match.li = p.i; match.sT = t; match.off = 0; match.d = p.d; return; }
+    if (++match.off >= 8) { match.s = null; match.i = -1; }
+    return;
+  }
   if (r) {
     if (match.i >= 0) {
       const p = r.project(lat, lon, match.i);
@@ -176,6 +244,7 @@ function matchRoute(lat, lon, t) {
   const cands = S.routeSel && S.routeSel !== 'auto' && routes[S.routeSel] ? [S.routeSel] : ['AM', 'PM'];   // a picked route overrides the commute auto-match
   for (const dir of cands) {
     const r = routes[dir]; if (!r) continue;
+    if (r.gpx) { const p = projectOwn(r, lat, lon); if (p) { match.li = p.i; best = { dir, p, score: 0 }; } continue; }
     const p = r.project(lat, lon, -1); if (p.d > 50) continue;
     let score = p.s;                               // prefer being near a route's start
     if (lastFix && lastFix.head != null && live.gv > 2) {
@@ -234,8 +303,11 @@ function closeLap(t, sEnd) {
   lap.avgW = lap.n ? Math.round(lap.pw / lap.n) : null;
   const r = match.route;
   if (lap.k != null && !lap.partial && r) {
-    lap.delta = lap.time + (lap.off || 0) - r.sections[lap.k].best;
-    if (lap.delta < 0) { if (!demo) saveBestLap(r, lap); lap.newBest = true; }
+    if (noBest(r.sections[lap.k].best)) { if (!demo) saveBestLap(r, lap); }   // first time on an own route: nothing to compare with
+    else {
+      lap.delta = lap.time + (lap.off || 0) - r.sections[lap.k].best;
+      if (lap.delta < 0) { if (!demo) saveBestLap(r, lap); lap.newBest = true; }
+    }
   }
   const cmp = screen !== 'scr-map';   // the map screen keeps best-lap comparisons out of sight
   if (!lap.final) toast(`${lap.name} ${fmtT(lap.time)}${cmp && lap.delta != null ? ' · ' + fmtD(lap.delta) : ''}${lap.avgW != null ? ' · ' + lap.avgW + ' W' : ''}${cmp && lap.newBest ? ' · best lap!' : ''}`, cmp && (lap.newBest || (lap.delta != null && lap.delta < 0)) ? 'ok' : '');
@@ -258,12 +330,13 @@ function finishRide(auto) {
   if (ftpOn()) ftpEnd(true);
   const r = match.route; ride.total = (t - ride.t0) / 1000;
   if (r && ride.sStart != null && ride.sStart < 400 && match.s != null && match.s > r.total - 150) {
-    ride.full = true; ride.recDelta = ride.total + r.recordAt(ride.sStart) - r.record.time;
-    if (ride.recDelta < 0) { if (!demo) saveRecord(r); ride.newRecord = true; }
+    if (noBest(r.record.time)) { ride.full = ride.firstRec = true; if (!demo) saveRecord(r); }
+    else { ride.full = true; ride.recDelta = ride.total + r.recordAt(ride.sStart) - r.record.time;
+    if (ride.recDelta < 0) { if (!demo) saveRecord(r); ride.newRecord = true; } }
   }
   chainCredit(true);
   if (REC.id) recFinish();
-  if (S.routeSel && S.routeSel !== 'auto') { S.routeSel = 'auto'; saveS(); }   // a picked route is for one ride; next ride matches the commute again
+  if (S.routeSel && S.routeSel !== 'auto') { S.routeSel = 'auto'; saveS(); if (r && r.gpx) match.li = -1; }   // a picked route is for one ride; next ride matches the commute again
   showSummary();
   const c = chainNow();
   if (!demo && chainState(c) !== 'good') setTimeout(() => toast(`${c.name}: ${Math.round(c.mw / 1000)} km since wax · ${chainWord(c).toLowerCase()}`, chainState(c) === 'bad' ? 'err' : ''), 1500);
@@ -848,7 +921,7 @@ function lapInfo(t) {
   const lap = ride.laps[ride.laps.length - 1]; const r = match.route; const s = match.s;
   const el = (t - lap.tStart) / 1000;
   let delta = null;
-  if (lap.k != null && !lap.partial && r && s != null && s - lap.s0 > 50) delta = el + (lap.off || 0) - r.bestLapAt(lap.k, s - lap.s0);
+  if (lap.k != null && !lap.partial && r && s != null && s - lap.s0 > 50 && !noBest(r.sections[lap.k].best)) delta = el + (lap.off || 0) - r.bestLapAt(lap.k, s - lap.s0);
   return { lap, el, delta, avgW: lap.n ? Math.round(lap.pw / lap.n) : null, left: lap.k != null && s != null ? lap.s1 - s : null };
 }
 function pill(el, d, words) {
@@ -1027,12 +1100,12 @@ function render(force) {
   const rideTime = ride && ride.started ? (ride.done ? ride.total : (t - ride.t0) / 1000) : null;
   const vk = v == null ? '–' : (v * 3.6).toFixed(1);
   const cadTxt = cad == null ? '–' : cad, hrTxt = hr == null ? '–' : hr;
-  const recD = r && ride && ride.started && !ride.done && s != null && ride.sStart != null ? ((t - ride.t0) / 1000 - (r.recordAt(s) - r.recordAt(ride.sStart))) : null;
+  const recD = r && !noBest(r.record.time) && ride && ride.started && !ride.done && s != null && ride.sStart != null ? ((t - ride.t0) / 1000 - (r.recordAt(s) - r.recordAt(ride.sStart))) : null;
 
   if (screen === 'scr-main') {
     set('m-clock', clock()); set('m-ride', rideTime == null ? 'Ready · starts when you roll' : 'Ride ' + fmtT(rideTime));
     set('m-mode', ivMode()); $('m-mode').className = ivWork() || ftpOn() ? 'ivm on' : ivOn() ? 'ivm' : '';
-    if (r && recD != null) { set('m-rec-lbl', 'vs record ' + fmtT(r.record.time)); pill('m-rec', recD, true); } else { set('m-rec-lbl', r ? r.label + ' · record ' + fmtT(r.record.time) : ''); $('m-rec').hidden = true; }
+    if (r && recD != null) { set('m-rec-lbl', 'vs record ' + fmtT(r.record.time)); pill('m-rec', recD, true); } else { set('m-rec-lbl', r ? r.label + (noBest(r.record.time) ? '' : ' · record ' + fmtT(r.record.time)) : ''); $('m-rec').hidden = true; }
     const B = bandNow(), pB = avg(B.sm); set('m-pwl', (B.iv ? 'Interval power · ' : 'Power · ') + B.sm + ' s');
     set('m-pw', pB == null ? '–' : pB); const st = bandUI('m-pw', null, pB, B.lo, B.hi); barUI('m', avg(5), pB, B.lo, B.hi);
     const bandEl = $('m-band'); set(bandEl, (pB == null ? 'Target' : st === 's-on' ? 'On target' : st === 's-low' ? 'Below' : 'Above') + ' · ' + B.lo + '–' + B.hi);
@@ -1044,7 +1117,7 @@ function render(force) {
       set('m-lapt', fmtT(L.el)); pill('m-lapd', L.delta); set('m-lapw', L.avgW == null ? '–' : L.avgW); bandUI('m-lapw', null, L.lap.kind === 'easy' ? null : L.avgW, S.bandLo, S.bandHi);
     } else {
       const k = r && s != null ? r.sectionAt(s) : null;
-      set('m-lapno', k != null ? `Lap ${k + 1} of ${r.sections.length}` : 'Lap 1'); set('m-lapnm', k != null ? r.sections[k].name : (ride && ride.done ? 'Finished' : 'Waiting')); set('m-lapleft', k != null ? 'best ' + fmtT(r.sections[k].best) : '');
+      set('m-lapno', k != null ? `Lap ${k + 1} of ${r.sections.length}` : 'Lap 1'); set('m-lapnm', k != null ? r.sections[k].name : (ride && ride.done ? 'Finished' : 'Waiting')); set('m-lapleft', k != null && !noBest(r.sections[k].best) ? 'best ' + fmtT(r.sections[k].best) : '');
       set('m-lapt', '0:00'); $('m-lapd').hidden = true; set('m-lapw', '–');
     }
     renderWindBike(t, v);
@@ -1370,7 +1443,8 @@ function showSummary() {
   set('s-title', r && ride.full ? (r.commute ? `${r.label} ride · ${r.from} → ${r.to}` : `${r.label} · ${r.from} → ${r.to}`) : 'Ride');
   set('s-time', fmtT(ride.total));
   const rec = $('s-rec');
-  if (ride.full) { rec.hidden = false; rec.className = 'pill ' + (ride.recDelta < 0 ? 'good' : 'bad'); set(rec, ride.newRecord ? `New record · ${fmtT(-ride.recDelta)} faster` : `${fmtT(Math.abs(ride.recDelta))} ${ride.recDelta < 0 ? 'faster' : 'slower'} than record ${fmtT(r.record.time)}`); }
+  if (ride.firstRec) { rec.hidden = false; rec.className = 'pill neutral'; set(rec, 'First ride on this route · time saved'); }
+  else if (ride.full) { rec.hidden = false; rec.className = 'pill ' + (ride.recDelta < 0 ? 'good' : 'bad'); set(rec, ride.newRecord ? `New record · ${fmtT(-ride.recDelta)} faster` : `${fmtT(Math.abs(ride.recDelta))} ${ride.recDelta < 0 ? 'faster' : 'slower'} than record ${fmtT(r.record.time)}`); }
   else rec.hidden = true;
   const ivp = $('s-iv'), ist = iv.key ? ivStats() : null;
   if (ist && ist.n) { ivp.hidden = false; set(ivp, isRoute() ? `${P_().name} · ${ist.n} block${ist.n === 1 ? '' : 's'} · ${fmtT(ist.on)} at threshold · ${ist.avg} W · ${ist.inb} % in band` : `${P_().name} · ${ist.n} reps · ${ist.avg} W avg`); }
@@ -1614,19 +1688,29 @@ async function paneCheck() {
   ];
   const bad = rows.filter(r => r.includes('ck bad')).length;
   el.innerHTML = `<div class="rowset"><button class="btn go" id="ck-go">${bad ? 'Start anyway' : 'Start riding'}</button><button class="btn" id="ck-re">Check again</button></div>
-    <h2>Route for this ride</h2><div class="rowset rsel">${[['auto', 'Commute (auto)'], ...Object.keys(routes).filter(k => !routes[k].commute).map(k => [k, routes[k].from + ' → ' + routes[k].to])].map(([k, nm]) => `<button class="btn small${(S.routeSel || 'auto') === k ? ' go' : ''}" data-rsel="${k}">${nm}</button>`).join('')}</div>
+    <h2>Route for this ride</h2><div class="rowset rsel">${[['auto', 'Commute (auto)'], ...Object.keys(routes).filter(k => !routes[k].commute).map(k => [k, routes[k].gpx ? esc2(routes[k].label) + ' · ' + km(routes[k].total) + ' km' : routes[k].from + ' → ' + routes[k].to])].map(([k, nm]) => `<button class="btn small${(S.routeSel || 'auto') === k ? ' go' : ''}" data-rsel="${k}">${nm}</button>`).join('')}</div>
     <p class="note">A picked route counts for one ride only, then the HUD goes back to matching the commute.</p>
+    <div class="rowset"><button class="btn" id="gpx-add">+ Import GPX</button>${Object.keys(routes).some(k => routes[k].gpx) ? '<button class="btn" id="gpx-del">' + (gpxDel ? 'Done' : 'Delete a route') + '</button>' : ''}</div>
+    ${gpxDel ? `<p class="note">Tap a route to delete it from this phone.</p><div class="rowset rsel">${Object.keys(routes).filter(k => routes[k].gpx).map(k => `<button class="btn small warn" data-gdel="${k}">✕ ${esc2(routes[k].label)}</button>`).join('')}</div>` : ''}
+    <input type="file" id="gpx-file" hidden>
     <h2>Pre-ride check${bad ? ` · ${bad} to fix` : ' · all good'}</h2><div class="cklist">${rows.join('')}</div>
     <h2>Tyre pressures</h2><div class="rowset">${stepper('Front', 'bar', 'pFront', 0.05, 3, 10, v => v.toFixed(2))}${stepper('Rear', 'bar', 'pRear', 0.05, 2, 10, v => v.toFixed(2))}</div>`;
   bindSteppers();
   $('ck-go').addEventListener('click', goRide);
   $('ck-re').addEventListener('click', () => paneCheck());
   $('ck-p').addEventListener('click', () => { S.pAt = Date.now(); saveS(); paneCheck(); });
+  $('gpx-add').addEventListener('click', () => $('gpx-file').click());
+  $('gpx-file').addEventListener('change', async e => { const f = e.target.files[0]; if (!f) return;
+    try { const r = await importGpx(f); toast(`${r.label} · ${km(r.total)} km · ${r.bends.length} bends`, 'ok'); } catch (x) { toast(x.message || 'Could not read this file', 'err'); }
+    paneCheck(); });
+  if ($('gpx-del')) $('gpx-del').addEventListener('click', () => { gpxDel = !gpxDel; paneCheck(); });
+  el.querySelectorAll('[data-gdel]').forEach(b => b.addEventListener('click', () => { if (match.route === routes[b.dataset.gdel] && ride && ride.started && !ride.done) { toast('You are riding this route now', 'err'); return; } deleteGpx(b.dataset.gdel); gpxDel = Object.keys(routes).some(k => routes[k].gpx); paneCheck(); }));
   el.querySelectorAll('[data-rsel]').forEach(b => b.addEventListener('click', () => { S.routeSel = b.dataset.rsel; saveS();
-    if (match.route && (S.routeSel === 'auto' ? !match.route.commute : match.route.dir !== S.routeSel)) { match.route = null; match.s = null; match.i = -1; match.off = 0; renderGarage(); }
+    if (match.route && (S.routeSel === 'auto' ? !match.route.commute : match.route.dir !== S.routeSel)) { match.route = null; match.s = null; match.i = -1; match.li = -1; match.off = 0; renderGarage(); }
     toast(S.routeSel === 'auto' ? 'Route · commute, matched automatically' : 'Route · ' + routes[S.routeSel].label, 'ok'); paneCheck(); }));
   el.querySelectorAll('[data-con]').forEach(b => b.addEventListener('click', () => (se => se.device ? se.connect() : se.pick())(sensors[b.dataset.con]).then(() => paneCheck()).catch(() => toast('Not connected', 'err'))));
 }
+let gpxDel = false;
 const esc2 = x => String(x).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]);
 
 /* ---------------- boot ---------------- */
@@ -1637,6 +1721,7 @@ async function boot() {
     const D = await (await fetch('data/route.json')).json();
     for (const dir of Object.keys(D.dirs)) routes[dir] = new Route(dir, D.dirs[dir], D.lat0);
     for (const dir of Object.keys(routes)) routes[dir].stops = (STOPS[dir] || []).map(([s, label, kind]) => ({ s, label, kind }));
+    loadGpxRoutes();
     applySavedBests();
   } catch (e) { toast('Route data missing', 'err'); }
   renderGarage();
@@ -1649,6 +1734,6 @@ async function boot() {
   if (qs.get('demo')) { await startDemo(+qs.get('demo'), +(qs.get('seek') || 0)); if (qs.get('screen')) show(qs.get('screen')); if (qs.get('iv')) { ivStart(qs.get('wk')); for (let i = 0; i < +qs.get('iv') && demo; i++) demoStep(true); } render(true); }
   else startGPS();
   if (qs.get('menu')) { openMenu(); pane(qs.get('menu')); }
-  window.__hud = { beepLog, actx: () => actx, ftp: () => ftp, ftpStart, ftpTap, ride: () => ride, match, routes, iv: () => iv, ivTap, ivStart, live, finishRide, show, demoStep, REC, rideCSV, MO, onPos };
+  window.__hud = { importGpx, S, beepLog, actx: () => actx, ftp: () => ftp, ftpStart, ftpTap, ride: () => ride, match, routes, iv: () => iv, ivTap, ivStart, live, finishRide, show, demoStep, REC, rideCSV, MO, onPos };
 }
 boot();
